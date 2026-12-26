@@ -3,9 +3,10 @@
 cd "$(dirname "$0")/.." || exit 1
 T="$(mktemp -d)"; export T; trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/ai" "$T/ent"
-export PATH="$T/bin:$PATH" SVCCTL_ROOT="$T/ai" SVCCTL_ENTITIES="$T/ent/services.json"
+export PATH="$T/bin:$PATH" SVCCTL_ROOT="$T/ai" SVCCTL_ENTITIES="$T/ent/services.json" SVCCTL_LOCK="$T/lock"
 U0=GPU-00000000-0000-0000-0000-000000000000
-printf '%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 >"$T/gpus"   # two GPUs
+U2=GPU-22222222-2222-2222-2222-222222222222   # third fake GPU: the concurrency case below runs two exclusives on it, free of any running fixture
+printf '%s\n%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 "$U2" >"$T/gpus"   # three GPUs
 printf '#!/bin/sh\ncat "%s/gpus"\n' "$T" >"$T/bin/nvidia-smi"
 cat >"$T/bin/docker" <<'EOF'
 #!/bin/sh
@@ -56,6 +57,13 @@ out_has "refusal names the blocker" e1
 log_lacks "refused up never ran" "e2 compose up"
 t ok "shared services coexist on one GPU" ./svcctl up s2
 t ok "a no-GPU service is never blocked, even by another running no-GPU service" ./svcctl up n1
+
+# two fresh exclusives on the empty third GPU, started simultaneously: exactly one may pass
+svc y1 "$U2"; svc y2 "$U2"
+./svcctl up y1 >"$T/r1" 2>&1 & q1=$!
+./svcctl up y2 >"$T/r2" 2>&1 & q2=$!
+wait $q1; c1=$?; wait $q2; c2=$?
+{ { [[ $c1 -eq 0 && $c2 -ne 0 ]] || [[ $c1 -ne 0 && $c2 -eq 0 ]]; } && grep -qF 'GPU in use' "$T/r$([ $c1 -ne 0 ] && echo 1 || echo 2)"; } || { bad=1; echo "FAIL: two simultaneous same-GPU ups must admit exactly one, blocker named"; }
 
 t ok "refresh" ./svcctl refresh
 grep -q '"name":"e1","state":"running","gpu":"'"$U0"'","shared":false' "$T/ent/services.json" || { bad=1; echo "FAIL: entities line for e1"; }

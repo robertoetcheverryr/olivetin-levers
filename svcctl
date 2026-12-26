@@ -6,6 +6,7 @@ set -euo pipefail
 export LC_ALL=C   # so [A-Za-z] in the name check means ASCII only
 ROOT="${SVCCTL_ROOT:-/srv/ai}"                                      # overridable only so tests can run
 ENTITIES="${SVCCTL_ENTITIES:-/etc/OliveTin/entities/services.json}"  # same
+LOCK="${SVCCTL_LOCK:-/run/lock/svcctl.lock}"                        # same; up/down never run without root outside sudo
 
 die() { echo "svcctl: $*" >&2; exit 1; }
 usage() { echo "usage: svcctl list | status [name] | up <name> | down <name> | refresh" >&2; exit 2; }
@@ -119,6 +120,9 @@ cmd_up() {
   local x="${1:-}" y blockers=""
   one "$@"
   [[ -z "${NOTE[$x]}" ]] || die "refusing to start $x: ${NOTE[$x]}"
+  # close the check-then-act window: hold one global lock from the exclusivity check through the start
+  { exec 9>"$LOCK"; } 2>/dev/null || die "cannot open the lock file $LOCK"
+  flock 9 || die "cannot lock $LOCK"
   discover
   for y in "${NAMES[@]}"; do
     [[ "$y" != "$x" ]] || continue

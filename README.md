@@ -33,7 +33,9 @@ svcctl runs `docker compose config --format json` in the folder and collects GPU
 
 `svcctl up X` refuses (non-zero exit, naming the blockers) if a running service shares a GPU UUID with X and they are not
 both shared. Running means compose state `running` or `restarting`. Nothing is stopped for you. `down` is
-`docker compose stop`, never `down`.
+`docker compose stop`, never `down`. Starts take a single system lock (`/run/lock/svcctl.lock`) from the exclusivity check
+through `up -d`, so two simultaneous starts of one GPU can never both pass; `down` deliberately takes no lock so it is never
+blocked behind a long image pull.
 
 ## Commands
 
@@ -49,7 +51,7 @@ the state shown in OliveTin is as of the last refresh.
 ### Option A: clone and run
 
 ```bash
-git clone --branch v0.1.0 https://github.com/OWNER/olivetin-levers.git
+git clone --branch v0.1.0 https://github.com/robertoetcheverryr/olivetin-levers.git
 cd olivetin-levers && [ "$(git rev-parse HEAD)" = "COMMIT_SHA_PLACEHOLDER" ] && sudo ./install.sh
 ```
 
@@ -76,25 +78,25 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 3. svcctl:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/OWNER/olivetin-levers/v0.1.0/svcctl && echo "SVCCTL_SHA256_PLACEHOLDER  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/svcctl && echo "f753311792e2e106c6e30777f80cc9d191d6f8208116bffcb940de0e8cb9e9e4  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
 ```
 
 4. sudoers (syntax-checked first):
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/OWNER/olivetin-levers/v0.1.0/sudoers/svcapi && echo "SUDOERS_SHA256_PLACEHOLDER  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/sudoers/svcapi && echo "12adeb731f07199f0d56a29a194f4b7628c34bf0c23dff7c4a0f264f027b5c9b  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
 ```
 
 5. OliveTin config:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/OWNER/olivetin-levers/v0.1.0/olivetin/config.yaml && echo "CONFIG_SHA256_PLACEHOLDER  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/olivetin/config.yaml && echo "ee6f9422004792992f14a7fb993e269925110ccecfbefb223d2bc2c59e641deb  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
 ```
 
 6. systemd drop-in (runs OliveTin as `svcapi`) and the entities directory:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/OWNER/olivetin-levers/v0.1.0/systemd/OliveTin.service.d/override.conf && echo "DROPIN_SHA256_PLACEHOLDER  override.conf" | sha256sum -c - && sudo install -D -o root -g root -m 644 override.conf /etc/systemd/system/OliveTin.service.d/override.conf )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/systemd/OliveTin.service.d/override.conf && echo "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  override.conf" | sha256sum -c - && sudo install -D -o root -g root -m 644 override.conf /etc/systemd/system/OliveTin.service.d/override.conf )
 sudo install -d -o root -g svcapi -m 750 /etc/OliveTin/entities
 ```
 
