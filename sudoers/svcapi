@@ -1,0 +1,9 @@
+# Wildcards also match extra words, so the guard is svcctl's own name validation, not this file.
+Defaults:svcapi !requiretty
+
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl list
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl refresh
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl status
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl status *
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl up *
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl down *

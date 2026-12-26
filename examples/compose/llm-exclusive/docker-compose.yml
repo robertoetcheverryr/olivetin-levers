@@ -1,0 +1,15 @@
+# Exclusive: takes a whole GPU. The UUID is fake; get yours with: nvidia-smi --query-gpu=name,uuid --format=csv,noheader
+services:
+  llm-exclusive:
+    image: ghcr.io/example/llm-server:latest
+    ports:
+      - "8080:8080"
+    volumes:
+      - /srv/models/llm:/models:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              capabilities: [gpu]
+              device_ids: ["GPU-00000000-0000-0000-0000-000000000000"]

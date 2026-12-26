@@ -1,0 +1,8 @@
+# Excluded: svcctl, OliveTin and the API ignore this folder.
+services:
+  scratch-excluded:
+    image: ghcr.io/example/experiment:latest
+    volumes:
+      - /srv/scratch/data:/data
+    labels:
+      svcctl.exclude: "true"

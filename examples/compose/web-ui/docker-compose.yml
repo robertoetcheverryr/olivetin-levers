@@ -1,0 +1,8 @@
+# No GPU: listed, and can be started or stopped at any time.
+services:
+  web-ui:
+    image: ghcr.io/example/web-ui:latest
+    ports:
+      - "3000:8080"
+    volumes:
+      - /srv/web-ui/data:/app/data

@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# svcctl - start/stop compose services under /srv/ai with GPU mutual exclusion. Run as root (via sudo).
+#   svcctl list | status [name] | up <name> | down <name> | refresh
+# Service labels: svcctl.exclude: "true" hides a folder; svcctl.shared: "true" lets it share a GPU with other shared services.
+set -euo pipefail
+export LC_ALL=C   # so [A-Za-z] in the name check means ASCII only
+ROOT="${SVCCTL_ROOT:-/srv/ai}"                                      # overridable only so tests can run
+ENTITIES="${SVCCTL_ENTITIES:-/etc/OliveTin/entities/services.json}"  # same
+
+die() { echo "svcctl: $*" >&2; exit 1; }
+usage() { echo "usage: svcctl list | status [name] | up <name> | down <name> | refresh" >&2; exit 2; }
+
+# stdin: docker compose config --format json; argv[1]: the host's GPU UUIDs, comma separated.
+# stdout: exclude|shared|uuids|note  (note is set when a service wants a GPU it cannot name by UUID)
+read -r -d '' PY_CFG <<'PY' || true
+import json, re, sys
+host = [g for g in sys.argv[1].split(",") if g]
+UUID = re.compile(r"^GPU-[0-9A-Fa-f-]+$")
+
+def as_map(v):  # shortcut: Compose may render labels/environment as a map or a KEY=VALUE list; unverified, accept both
+    if isinstance(v, list):
+        return dict(i.partition("=")[::2] for i in v if isinstance(i, str))
+    return v if isinstance(v, dict) else {}
+
+excl = shared = False
+uuids, bad = set(), []
+for name, svc in (json.load(sys.stdin).get("services") or {}).items():
+    labels = as_map(svc.get("labels"))
+    excl |= str(labels.get("svcctl.exclude")).lower() == "true"
+    shared |= str(labels.get("svcctl.shared")).lower() == "true"
+    ids, unpinned = set(), False
+    devs = (((svc.get("deploy") or {}).get("resources") or {}).get("reservations") or {}).get("devices") or []
+    for d in [devs] if isinstance(devs, dict) else devs:  # shortcut: devices layout unverified, accept a single dict too
+        if not (d.get("device_ids") or "gpu" in (d.get("capabilities") or [])):
+            continue
+        for i in d.get("device_ids") or [None]:
+            if i and UUID.match(str(i)):
+                ids.add(i)
+            else:
+                unpinned = True
+    for t in str(as_map(svc.get("environment")).get("NVIDIA_VISIBLE_DEVICES") or "").split(","):
+        if t.strip():
+            if UUID.match(t.strip()):
+                ids.add(t.strip())
+            else:
+                unpinned = True
+    if unpinned:
+        if len(host) == 1:  # the single-GPU exception
+            ids.add(host[0])
+        else:
+            bad.append(name)
+    uuids |= ids
+note = "requests a GPU without a UUID; pin device_ids by UUID (" + ", ".join(bad) + ")" if bad else ""
+print("|".join([str(excl).lower(), str(shared).lower(), ",".join(sorted(uuids)), note]))
+PY
+
+# stdin: docker compose ps --format json. running = any container running or restarting.
+read -r -d '' PY_PS <<'PY' || true
+import json, sys
+t = sys.stdin.read().strip()
+try:  # shortcut: ps output is a JSON array or JSON lines depending on the Compose version; accept both
+    items = json.loads(t) if t else []
+except ValueError:
+    items = [json.loads(l) for l in t.splitlines() if l.strip()]
+if isinstance(items, dict):
+    items = [items]
+print("running" if any(i.get("State") in ("running", "restarting") for i in items) else "stopped")
+PY
+
+HOST_GPUS="$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | tr -d ' ' | paste -sd, - || true)"
+declare -A SHARED GPUS NOTE
+NAMES=()
+ST=""
+
+valid() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; }
+
+# load <name>: fills SHARED/GPUS/NOTE. Fails if the folder is missing or excluded.
+load() {
+  local out excl
+  [[ -f "$ROOT/$1/docker-compose.yml" ]] || return 1
+  out="$(cd "$ROOT/$1" && docker compose config --format json | python3 -c "$PY_CFG" "$HOST_GPUS")" || die "cannot read the compose file of $1"
+  IFS='|' read -r excl SHARED["$1"] GPUS["$1"] NOTE["$1"] <<<"$out"
+  [[ "$excl" != true ]]
+}
+
+discover() {
+  local d n
+  NAMES=()
+  for d in "$ROOT"/*/; do
+    n="${d%/}"; n="${n##*/}"
+    if valid "$n" && load "$n"; then NAMES+=("$n"); fi
+  done
+}
+
+# state <name>: sets ST to running or stopped
+state() {
+  local out
+  out="$(cd "$ROOT/$1" && docker compose ps --format json)" || die "docker compose ps failed in $1"
+  ST="$(python3 -c "$PY_PS" <<<"$out")" || die "cannot parse the ps output of $1"
+}
+
+line() { state "$1"; printf '%-24s %-8s shared=%-5s gpu=%s%s\n' "$1" "$ST" "${SHARED[$1]}" "${GPUS[$1]:--}" "${NOTE[$1]:+  INVALID: ${NOTE[$1]}}"; }
+
+# one <args>: exactly one valid name of a discovered, non-excluded service
+one() {
+  if [[ $# -ne 1 ]] || ! valid "$1" || ! load "$1"; then die "need exactly one known service name (see: svcctl list)"; fi
+}
+
+overlap() {  # do two comma separated UUID lists share an entry?
+  local a A
+  IFS=, read -ra A <<<"$1"
+  for a in "${A[@]}"; do [[ ",$2," == *",$a,"* ]] && return 0; done
+  return 1
+}
+
+cmd_list() { local n; discover; for n in "${NAMES[@]}"; do line "$n"; done; }
+
+cmd_up() {
+  local x="${1:-}" y blockers=""
+  one "$@"
+  [[ -z "${NOTE[$x]}" ]] || die "refusing to start $x: ${NOTE[$x]}"
+  discover
+  for y in "${NAMES[@]}"; do
+    [[ "$y" != "$x" ]] || continue
+    overlap "${GPUS[$x]}" "${GPUS[$y]}" || continue
+    [[ "${SHARED[$x]}" == true && "${SHARED[$y]}" == true ]] && continue
+    state "$y"
+    [[ "$ST" == running ]] && blockers+=" $y"
+  done
+  [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (svcctl down <name> first)"
+  (cd "$ROOT/$x" && docker compose up -d)
+}
+
+# stop, never "compose down": containers are kept and the VRAM is freed
+cmd_down() { one "$@"; (cd "$ROOT/$1" && docker compose stop); }
+
+# Atomic: write a temp file next to the target, then rename over it. Invalid services stay out.
+cmd_refresh() {
+  local tmp n
+  discover
+  tmp="$(mktemp "$(dirname "$ENTITIES")/.services.XXXXXX")"
+  for n in "${NAMES[@]}"; do
+    [[ -z "${NOTE[$n]}" ]] || continue
+    state "$n"
+    printf '{"name":"%s","state":"%s","gpu":"%s","shared":%s}\n' "$n" "$ST" "${GPUS[$n]}" "${SHARED[$n]}" >>"$tmp"
+  done
+  chmod 640 "$tmp"
+  [[ $EUID -ne 0 ]] || chown root:svcapi "$tmp"
+  mv "$tmp" "$ENTITIES"
+}
+
+verb="${1:-}"; shift || usage
+case "$verb" in
+  list|refresh) [[ $# -eq 0 ]] || usage; "cmd_$verb" ;;
+  status)       if [[ $# -eq 0 ]]; then cmd_list; else one "$@"; line "$1"; fi ;;
+  up|down)      "cmd_$verb" "$@" ;;
+  *)            usage ;;
+esac

@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Self-check for svcctl using a fake docker and nvidia-smi (no root, Docker or GPU needed): bash tests/check.sh
+cd "$(dirname "$0")/.." || exit 1
+T="$(mktemp -d)"; export T; trap 'rm -rf "$T"' EXIT
+mkdir -p "$T/bin" "$T/ai" "$T/ent"
+export PATH="$T/bin:$PATH" SVCCTL_ROOT="$T/ai" SVCCTL_ENTITIES="$T/ent/services.json"
+U0=GPU-00000000-0000-0000-0000-000000000000
+printf '%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 >"$T/gpus"   # two GPUs
+printf '#!/bin/sh\ncat "%s/gpus"\n' "$T" >"$T/bin/nvidia-smi"
+cat >"$T/bin/docker" <<'EOF'
+#!/bin/sh
+s="$(basename "$PWD")"; echo "$s $*" >>"$T/log"
+case "$2" in
+  config) cat "$T/ai/$s/config.json" ;;
+  ps) cat "$T/ai/$s/ps.json" ;;
+  up) echo '[{"State":"running"}]' >"$T/ai/$s/ps.json" ;;
+  stop) echo '[{"State":"exited"}]' >"$T/ai/$s/ps.json" ;;
+  *) exit 9 ;;   # "compose down" lands here
+esac
+EOF
+chmod +x "$T"/bin/*
+
+# svc <name> <uuid|count|none> [running] [shared]
+svc() {
+  local d="$T/ai/$1" dev=""
+  mkdir -p "$d"; touch "$d/docker-compose.yml"
+  case "$2" in
+    none) ;;
+    count) dev='"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","count":1,"capabilities":["gpu"]}]}}},' ;;
+    *) dev='"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","capabilities":["gpu"],"device_ids":["'"$2"'"]}]}}},' ;;
+  esac
+  echo '{"services":{"app":{'"$dev"'"labels":{"svcctl.shared":"'"${4:-false}"'"}}}}' >"$d/config.json"
+  echo '[{"State":"'"${3:-exited}"'"}]' >"$d/ps.json"
+}
+
+bad=0
+# t <ok|no> <description> <command...>: runs the command, checks success/failure; output is kept in $T/out
+t() { local want="$1" msg="$2"; shift 2; "$@" >"$T/out" 2>&1; local rc=$?
+  { [[ $want == ok && $rc -eq 0 ]] || [[ $want == no && $rc -ne 0 ]]; } || { bad=1; echo "FAIL: $msg"; }; }
+out_has() { grep -qF -- "$2" "$T/out" || { bad=1; echo "FAIL: $1"; }; }
+log_has() { grep -qF -- "$2" "$T/log" || { bad=1; echo "FAIL: $1"; }; }
+log_lacks() { ! grep -qF -- "$2" "$T/log" || { bad=1; echo "FAIL: $1"; }; }
+
+svc e1 "$U0" running; svc e2 "$U0"; svc s1 GPU-11111111-1111-1111-1111-111111111111 running true
+svc s2 GPU-11111111-1111-1111-1111-111111111111 exited true; svc n1 none; svc n2 none running; svc bad count
+svc hidden "$U0"; sed -i 's/"false"/"x"/; s/"labels":{/"labels":{"svcctl.exclude":"true",/' "$T/ai/hidden/config.json"
+: >"$T/log"
+
+for name in ../e1 a/b "a b" -x "" "e1;id" $'e1\n' nope hidden; do t no "bad name '$name'" ./svcctl up "$name"; done
+t no "extra argument" ./svcctl down e1 e2
+log_lacks "bad names reached docker compose up/stop" " up"
+log_lacks "bad names reached docker compose stop" " stop"
+
+t no "exclusive refused while e1 runs on the same GPU" ./svcctl up e2
+out_has "refusal names the blocker" e1
+log_lacks "refused up never ran" "e2 compose up"
+t ok "shared services coexist on one GPU" ./svcctl up s2
+t ok "a no-GPU service is never blocked, even by another running no-GPU service" ./svcctl up n1
+
+t ok "refresh" ./svcctl refresh
+grep -q '"name":"e1","state":"running","gpu":"'"$U0"'","shared":false' "$T/ent/services.json" || { bad=1; echo "FAIL: entities line for e1"; }
+grep -q '"name":"bad"\|"name":"hidden"' "$T/ent/services.json" && { bad=1; echo "FAIL: invalid or excluded service in entities"; }
+t ok "list shows the invalid service" ./svcctl list; out_has "invalid is flagged" "INVALID"
+t no "up refuses a GPU request without a UUID on a multi-GPU host" ./svcctl up bad
+out_has "message says to pin device_ids" device_ids
+log_lacks "invalid up never ran" "bad compose up"
+
+t ok "down" ./svcctl down e1
+log_has "down used stop" "e1 compose stop"
+log_lacks "down never used compose down" "compose down"
+
+if [[ $bad -eq 0 ]]; then echo "svcctl self-check: ok"; else echo "svcctl self-check: FAILED"; exit 1; fi

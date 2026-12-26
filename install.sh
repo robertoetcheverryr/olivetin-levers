@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# Installs the pinned OliveTin and svcctl from this checkout. Run: sudo ./install.sh [--regen-secrets]
+# Existing /etc/OliveTin/olivetin.env is kept unless --regen-secrets.
+set -euo pipefail
+VER=3000.24.1
+SHA=6bb029bd0402fce7cc503b36563bfea0c4da96a025f5813f72f2eadfcffb40e3
+cd "$(dirname "$0")"
+[[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
+tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
+
+curl -fsSL -o "$tmp/ot.deb" "https://github.com/OliveTin/OliveTin/releases/download/$VER/OliveTin_linux_amd64.deb"
+echo "$SHA  $tmp/ot.deb" | sha256sum -c - >/dev/null
+dpkg -i "$tmp/ot.deb"   # does not start the service
+
+id svcapi >/dev/null 2>&1 || useradd --system --shell /usr/sbin/nologin svcapi
+install -D -o root -g root -m 755 svcctl /srv/tools/svcctl
+visudo -cf sudoers/svcapi
+install -o root -g root -m 440 sudoers/svcapi /etc/sudoers.d/svcapi
+install -o root -g root -m 644 olivetin/config.yaml /etc/OliveTin/config.yaml
+install -D -o root -g root -m 644 systemd/OliveTin.service.d/override.conf /etc/systemd/system/OliveTin.service.d/override.conf
+install -d -o root -g svcapi -m 750 /etc/OliveTin/entities
+
+if [[ "${1:-}" == --regen-secrets || ! -f /etc/OliveTin/olivetin.env ]]; then
+  command -v argon2 >/dev/null || apt-get install -y argon2
+  read -r -s -p "Operator password: " pw; echo
+  hash="$(printf %s "$pw" | argon2 "$(openssl rand -base64 16)" -id -t 4 -m 16 -p 6 -l 32 -e)"
+  # umask inside the subshell, so the secrets are never world-readable; single quotes because the hash contains $
+  ( umask 077; printf "OLIVETIN_HERMES_KEY=%s\nOLIVETIN_OPERATOR_KEY=%s\nOLIVETIN_OPERATOR_PASSWORD_HASH='%s'\n" \
+      "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$hash" >/etc/OliveTin/olivetin.env )
+  chown root:svcapi /etc/OliveTin/olivetin.env; chmod 640 /etc/OliveTin/olivetin.env
+  unset pw hash
+fi
+
+systemctl daemon-reload
+systemctl enable OliveTin
+systemctl restart OliveTin

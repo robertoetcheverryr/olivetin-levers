@@ -1,0 +1,76 @@
+# Static config for OliveTin 3000.24.1. Services come from the entities file that "svcctl refresh" writes.
+# UNVERIFIED live: the ${{ VAR }} form (the docs' alternative is {{ .Env.VAR }}), the entity dropdown
+# (argument and entity are both called "service"), and OliveTin reloading the file after svcctl renames over it.
+authRequireGuestsToLogin: true
+authLocalUsers:
+  enabled: true
+  users:
+    - username: hermes
+      usergroup: agents
+      apiKey: "${{ OLIVETIN_HERMES_KEY }}"
+    - username: operator
+      usergroup: operators
+      password: "${{ OLIVETIN_OPERATOR_PASSWORD_HASH }}"
+      apiKey: "${{ OLIVETIN_OPERATOR_KEY }}"
+
+accessControlLists:
+  - name: users
+    matchUsergroups: [agents, operators]
+    addToEveryAction: true
+    permissions: {view: true, exec: true, logs: true}   # StartActionAndWait needs logs
+  - name: system
+    matchUsergroups: [system]
+    addToEveryAction: true
+    permissions: {exec: true}                           # execOnStartup runs as "system"
+
+entities:
+  - name: service
+    file: /etc/OliveTin/entities/services.json
+
+actions:
+  - title: List services
+    id: list
+    exec: [sudo, /srv/tools/svcctl, list]
+
+  - title: Service status
+    id: svc_status
+    exec: [sudo, /srv/tools/svcctl, status, "{{ service }}"]
+    arguments:
+      - name: service
+        title: Service
+        entity: service
+        choices:
+          - value: "{{ service.name }}"
+            title: "{{ service.name }}"
+
+  - title: Start service
+    id: svc_up
+    exec: [sudo, /srv/tools/svcctl, up, "{{ service }}"]
+    arguments:
+      - name: service
+        title: Service
+        entity: service
+        choices:
+          - value: "{{ service.name }}"
+            title: "{{ service.name }}"
+
+  - title: Stop service
+    id: svc_down
+    exec: [sudo, /srv/tools/svcctl, down, "{{ service }}"]
+    arguments:
+      - name: service
+        title: Service
+        entity: service
+        choices:
+          - value: "{{ service.name }}"
+            title: "{{ service.name }}"
+
+  - title: Refresh services
+    id: svc_refresh
+    exec: [sudo, /srv/tools/svcctl, refresh]
+
+  - title: Refresh services at startup
+    id: svc_refresh_startup
+    hidden: true
+    execOnStartup: true
+    exec: [sudo, /srv/tools/svcctl, refresh]
