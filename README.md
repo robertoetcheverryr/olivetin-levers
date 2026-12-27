@@ -52,7 +52,7 @@ the state shown in OliveTin is as of the last refresh.
 
 ```bash
 git clone --branch v0.1.0 https://github.com/robertoetcheverryr/olivetin-levers.git
-cd olivetin-levers && [ "$(git rev-parse HEAD)" = "COMMIT_SHA_PLACEHOLDER" ] && sudo ./install.sh
+cd olivetin-levers && printf '%s\n' "f753311792e2e106c6e30777f80cc9d191d6f8208116bffcb940de0e8cb9e9e4  svcctl" "12adeb731f07199f0d56a29a194f4b7628c34bf0c23dff7c4a0f264f027b5c9b  sudoers/svcapi" "ee6f9422004792992f14a7fb993e269925110ccecfbefb223d2bc2c59e641deb  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
 ```
 
 Read `install.sh` first (about 40 lines). It asks for the operator password (not echoed) and generates the API keys on the host.
