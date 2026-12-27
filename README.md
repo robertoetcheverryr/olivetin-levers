@@ -6,7 +6,8 @@
 Start and stop Docker Compose services on a GPU box from a web UI or an API call, without two services fighting
 over one GPU. `svcctl` (one bash script) does the work; [OliveTin](https://www.olivetin.app/) is the UI and API.
 
-Every `/srv/ai/<folder>/docker-compose.yml` is a service named after its folder. Adding a model means adding a folder.
+Every `<service-root>/<folder>/docker-compose.yml` is a service named after its folder. Adding a model means adding a folder.
+The service root defaults to `/srv/ai`; relocate it with `SVCCTL_ROOT` in `/etc/svcctl.conf` (root-owned, read at every run).
 
 ## Requirements
 
@@ -44,8 +45,11 @@ blocked behind a long image pull.
 
 `svcctl list` (bare `status` is the same), `status <name>`, `up <name>`, `down <name>`, `refresh`.
 Name commands take exactly one name matching `^[A-Za-z0-9][A-Za-z0-9-]*$` that is a discovered, non-excluded folder; anything else is rejected.
+A folder whose compose file `docker compose config` cannot read (broken YAML, and docker's own error is shown) is listed `INVALID`
+with its error and refused by `up`; every other folder keeps working.
 
-`refresh` rewrites `/etc/OliveTin/entities/services.json` (JSON lines with `name`, `state`, `gpu`, `shared`; atomic rename). It runs
+`refresh` rewrites `/etc/OliveTin/entities/services.json` (JSON lines with `name`, `state`, `gpu`, `shared`; atomic rename; `INVALID` folders are
+kept out; a failure mid-write leaves no temp file behind). A GPU-less service has `gpu: ""` in the file, shown as `gpu=-` by `list`/`status`. It runs
 only when OliveTin starts and when you press **Refresh services** (or call `svc_refresh`), so after adding a folder, refresh;
 the state shown in OliveTin is as of the last refresh.
 
@@ -55,7 +59,7 @@ the state shown in OliveTin is as of the last refresh.
 
 ```bash
 git clone --branch v0.1.0 https://github.com/robertoetcheverryr/olivetin-levers.git
-cd olivetin-levers && printf '%s\n' "f753311792e2e106c6e30777f80cc9d191d6f8208116bffcb940de0e8cb9e9e4  svcctl" "12adeb731f07199f0d56a29a194f4b7628c34bf0c23dff7c4a0f264f027b5c9b  sudoers/svcapi" "ee6f9422004792992f14a7fb993e269925110ccecfbefb223d2bc2c59e641deb  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
+cd olivetin-levers && printf '%s\n' "8e9bc38a11fc5a7c023ed3c970e90cc5ede35296b14fe3560349f61d1bb16a65  svcctl" "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  sudoers/svcapi" "ee6f9422004792992f14a7fb993e269925110ccecfbefb223d2bc2c59e641deb  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
 ```
 
 Read `install.sh` first (about 40 lines). It asks for the operator password (not echoed) and generates the API keys on the host.
@@ -81,13 +85,13 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 3. svcctl:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/svcctl && echo "f753311792e2e106c6e30777f80cc9d191d6f8208116bffcb940de0e8cb9e9e4  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/svcctl && echo "8e9bc38a11fc5a7c023ed3c970e90cc5ede35296b14fe3560349f61d1bb16a65  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
 ```
 
 4. sudoers (syntax-checked first):
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/sudoers/svcapi && echo "12adeb731f07199f0d56a29a194f4b7628c34bf0c23dff7c4a0f264f027b5c9b  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/sudoers/svcapi && echo "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
 ```
 
 5. OliveTin config:
@@ -96,11 +100,13 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 ( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/olivetin/config.yaml && echo "ee6f9422004792992f14a7fb993e269925110ccecfbefb223d2bc2c59e641deb  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
 ```
 
-6. systemd drop-in (runs OliveTin as `svcapi`) and the entities directory:
+6. systemd drop-in (runs OliveTin as `svcapi`), the entities directory, and the service-root config (edit `/etc/svcctl.conf` to relocate):
 
 ```bash
 ( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.0/systemd/OliveTin.service.d/override.conf && echo "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  override.conf" | sha256sum -c - && sudo install -D -o root -g root -m 644 override.conf /etc/systemd/system/OliveTin.service.d/override.conf )
 sudo install -d -o root -g svcapi -m 750 /etc/OliveTin/entities
+sudo test -f /etc/svcctl.conf || echo 'SVCCTL_ROOT=/srv/ai' | sudo tee /etc/svcctl.conf
+sudo mkdir -p "$(sudo sh -c '. /etc/svcctl.conf; printf %s "${SVCCTL_ROOT:-/srv/ai}"')"
 ```
 
 7. Secrets. Unlock sudo first, so no sudo prompt appears while typing the password:
@@ -144,7 +150,7 @@ Action ids: `list`, `svc_status`, `svc_up`, `svc_down` (the last three take `ser
 OliveTin runs as `svcapi` and can only run `/srv/tools/svcctl` through sudo. The sudoers wildcards are safe because:
 svcctl accepts exactly one validated name that must be a discovered folder and rejects everything else before docker is touched;
 OliveTin runs it from an argv list (no shell) with the name taken from an entity dropdown it validates; and `/srv/tools` is
-root-owned, so `svcapi` cannot replace the script. `/srv/ai` must stay root-writable only, since compose runs as root there.
+root-owned, so `svcapi` cannot replace the script. The service root (default `/srv/ai`) must stay root-writable only, since compose runs as root there.
 Secrets live only in `/etc/OliveTin/olivetin.env` (`root:svcapi` 640). OliveTin's API has no TLS: keep it on a trusted network.
 
 ## Test
@@ -153,7 +159,7 @@ Secrets live only in `/etc/OliveTin/olivetin.env` (`root:svcapi` 640). OliveTin'
 CI (badge above) runs on every push and pull request: `shellcheck`, `bash -n`, and a `visudo -cf` check of the
 sudoers file, the self-check in Debian 13 and Ubuntu 24.04 containers as root and as an unprivileged user, an
 end-to-end pass against real Docker Compose v2 (start, state, refresh, stop, both GPU declaration shapes parsed
-from real `compose config` output), and a gate that pairs each of the four installed files' current sha256 with
+from real `compose config` output, a broken compose folder surfacing as `INVALID` without touching the others), and a gate that pairs each of the four installed files' current sha256 with
 the name it is pinned under in the commands above (the OliveTin package sha256 is pinned in the README but only
 its release URL is checked to exist). All actions and images CI uses are pinned to commit SHAs and digests.
 

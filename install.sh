@@ -20,7 +20,21 @@ install -o root -g root -m 644 olivetin/config.yaml /etc/OliveTin/config.yaml
 install -D -o root -g root -m 644 systemd/OliveTin.service.d/override.conf /etc/systemd/system/OliveTin.service.d/override.conf
 install -d -o root -g svcapi -m 750 /etc/OliveTin/entities
 
-if [[ "${1:-}" == --regen-secrets || ! -f /etc/OliveTin/olivetin.env ]]; then
+# Operator-selectable service root (svcctl sources this; edit it to relocate /srv/ai). Never clobber operator edits.
+[[ -f /etc/svcctl.conf ]] || install -o root -g root -m 644 /dev/null /etc/svcctl.conf
+grep -q '^SVCCTL_ROOT=' /etc/svcctl.conf || echo 'SVCCTL_ROOT=/srv/ai' >>/etc/svcctl.conf
+. /etc/svcctl.conf
+install -d -o root -g root -m 755 "${SVCCTL_ROOT:-/srv/ai}"
+
+env_ok=false
+if [[ "${1:-}" != --regen-secrets && -f /etc/OliveTin/olivetin.env ]]; then
+  env_ok=true
+  for v in OLIVETIN_HERMES_KEY OLIVETIN_OPERATOR_KEY OLIVETIN_OPERATOR_PASSWORD_HASH; do
+    grep -q "^$v=" /etc/OliveTin/olivetin.env || env_ok=false
+  done
+  [[ "$env_ok" == true ]] || echo "warning: existing /etc/OliveTin/olivetin.env is missing a required key; regenerating" >&2
+fi
+if [[ "$env_ok" != true ]]; then
   command -v argon2 >/dev/null || apt-get install -y argon2
   read -r -s -p "Operator password: " pw; echo
   hash="$(printf %s "$pw" | argon2 "$(openssl rand -base64 16)" -id -t 4 -m 16 -p 6 -l 32 -e)"

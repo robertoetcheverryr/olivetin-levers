@@ -60,6 +60,16 @@ t no "up rejects an existing folder whose name breaks the pattern" ./svcctl up i
 out_has "rejection points at the service list" "known service name"
 log_lacks "invalid folder name never reached docker" "inv@lid compose up"
 
+# a folder whose compose cannot be read is INVALID data, not a fatal error: the rest of the box stays usable
+mkdir -p "$T/ai/brk"; touch "$T/ai/brk/docker-compose.yml"   # fake docker `config` cats a missing config.json and fails
+t ok "list survives a broken compose folder" ./svcctl list
+out_has "broken folder flagged INVALID with reason" "INVALID: cannot read the compose file of brk"
+out_has "docker's real error surfaces, not a parser traceback" "No such file"
+out_has "healthy services listed despite the broken folder" "e1"
+t no "up refuses the broken folder" ./svcctl up brk
+out_has "the refusal repeats the compose error" "cannot read the compose file of brk"
+log_lacks "broken folder never received docker up" "brk compose up"
+
 t no "exclusive refused while e1 runs on the same GPU" ./svcctl up e2
 out_has "refusal names the blocker" e1
 log_lacks "refused up never ran" "e2 compose up"
@@ -75,7 +85,7 @@ wait $q1; c1=$?; wait $q2; c2=$?
 
 t ok "refresh" ./svcctl refresh
 grep -q '"name":"e1","state":"running","gpu":"'"$U0"'","shared":false' "$T/ent/services.json" || { bad=1; echo "FAIL: entities line for e1"; }
-grep -q '"name":"bad"\|"name":"hidden"' "$T/ent/services.json" && { bad=1; echo "FAIL: invalid or excluded service in entities"; }
+grep -q '"name":"bad"\|"name":"hidden"\|"name":"brk"' "$T/ent/services.json" && { bad=1; echo "FAIL: invalid, excluded or broken service in entities"; }
 t ok "list shows the invalid service" ./svcctl list; out_has "invalid is flagged" "INVALID"
 t no "up refuses a GPU request without a UUID on a multi-GPU host" ./svcctl up bad
 out_has "message says to pin device_ids" device_ids
@@ -85,11 +95,30 @@ t ok "down" ./svcctl down e1
 log_has "down used stop" "e1 compose stop"
 log_lacks "down never used compose down" "compose down"
 
+# a mid-refresh failure must not leave a .services.* file beside the entities target
+svc z1 none; rm "$T/ai/z1/ps.json"        # fake docker `ps` fails, so state() dies after refresh opened its temp
+t no "refresh dies on an unreadable service state" ./svcctl refresh
+[[ -z "$(find "$T/ent" -name '.services.*' -print -quit)" ]] || { bad=1; echo "FAIL: refresh leaked a temp file after a mid-loop failure"; }
+rm -rf "$T/ai/z1"
+
 # single-GPU host: an unpinned GPU request resolves to the only GPU instead of being refused
 echo "$U0" >"$T/gpus"              # nvidia-smi is re-read by each svcctl call: the host now has exactly one GPU
 svc g1 count
 t ok "single-GPU exception admits an unpinned request" ./svcctl up g1
 t ok "single-GPU exception state readable" ./svcctl status g1
 out_has "exception resolves to the sole GPU" "gpu=$U0"
+
+# selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
+mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"
+echo '{"services":{"app":{"labels":{}}}}' >"$T/ai2/q1/config.json"
+echo '[{"State":"exited"}]' >"$T/ai2/q1/ps.json"
+printf 'SVCCTL_ROOT="%s"\n' "$T/ai2" >"$T/svcctl.conf"
+t ok "conf selects the service root" env -u SVCCTL_ROOT SVCCTL_CONF="$T/svcctl.conf" ./svcctl list
+out_has "conf root is listed" q1
+t ok "env still overrides conf" env SVCCTL_CONF="$T/svcctl.conf" ./svcctl list
+grep -qF q1 "$T/out" && { bad=1; echo "FAIL: caller env did not override conf"; }
+printf 'SVCCTL_ROOT="%s"\n' "$T/nothere" >"$T/svcctl.conf"
+t no "nonexistent conf root fails visibly" env -u SVCCTL_ROOT SVCCTL_CONF="$T/svcctl.conf" ./svcctl list
+out_has "missing root points at the conf file" "check SVCCTL_ROOT in"
 
 if [[ $bad -eq 0 ]]; then echo "svcctl self-check: ok"; else echo "svcctl self-check: FAILED"; exit 1; fi

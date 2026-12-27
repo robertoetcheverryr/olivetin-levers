@@ -1,5 +1,6 @@
 # Wildcards also match extra words, so the guard is svcctl's own name validation, not this file.
 Defaults:svcapi !requiretty
+Defaults:svcapi env_reset,secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl list
 svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl refresh

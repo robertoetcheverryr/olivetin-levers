@@ -59,13 +59,18 @@ jobs:
           G=GPU-00000000-0000-0000-0000-000000000000   # fake UUID: never starts, only the parse paths run
           T="$(mktemp -d)"
           mkdir -p "$T/ent"
-          for d in nogpu shrd gpu-pin gpu-env; do mkdir -p "$T/ai/$d" && touch "$T/ai/$d/docker-compose.yml"; done
+          for d in nogpu shrd gpu-pin gpu-env brk; do mkdir -p "$T/ai/$d" && touch "$T/ai/$d/docker-compose.yml"; done
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n' "$BB" >"$T/ai/nogpu/docker-compose.yml"
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.shared: "true"}\n' "$BB" >"$T/ai/shrd/docker-compose.yml"
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, capabilities: [gpu], device_ids: ["%s"]}]}}}\n' "$BB" "$G" >"$T/ai/gpu-pin/docker-compose.yml"
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-env/docker-compose.yml"
+          printf 'this: is: not: valid: yaml:\n' >"$T/ai/brk/docker-compose.yml"   # broken compose: real parser error path
           export SVCCTL_ROOT="$T/ai" SVCCTL_ENTITIES="$T/ent/services.json" SVCCTL_LOCK="$T/lock"
           out="$(./svcctl list)"; echo "$out"
+          # a broken folder must be INVALID data, not a fatal error, through the real compose parser
+          grep -q 'brk .*INVALID: cannot read the compose file' <<<"$out" || { echo "broken folder not flagged INVALID"; exit 1; }
+          grep -q 'nogpu' <<<"$out" || { echo "healthy services hidden by the broken folder"; exit 1; }
+          if ./svcctl up brk; then echo "up accepted a broken folder"; exit 1; fi
           # the two GPU declaration shapes must each resolve to the pinned UUID through real compose config output
           [ "$(grep -c "gpu=$G" <<<"$out")" -eq 2 ] || { echo "GPU parse failed"; exit 1; }
           ./svcctl up nogpu
@@ -73,6 +78,7 @@ jobs:
           ./svcctl status nogpu | grep -q running
           ./svcctl refresh
           grep -q '"name":"nogpu","state":"running"' "$T/ent/services.json"
+          if grep -q '"name":"brk"' "$T/ent/services.json"; then echo "broken folder leaked into entities"; exit 1; fi
           ./svcctl down nogpu
           ./svcctl down shrd
           ./svcctl status nogpu | grep -q stopped
@@ -87,6 +93,7 @@ jobs:
           for f in svcctl sudoers/svcapi olivetin/config.yaml systemd/OliveTin.service.d/override.conf; do
             h="$(sha256sum "$f" | cut -d' ' -f1)"
             grep -q "$h  ${f##*/}" README.md || { echo "::error::README does not pin $f to its installed name ($h)"; exit 1; }
+            grep -q "$h  $f" README.md || { echo "::error::README Option A does not pin $f by path ($h)"; exit 1; }
           done
           curl -fsIL -o /dev/null "https://github.com/OliveTin/OliveTin/releases/download/3000.24.1/OliveTin_linux_amd64.deb"
       - name: Option B raw URLs exist at this tag
