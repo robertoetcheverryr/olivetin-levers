@@ -10,12 +10,18 @@ printf '%s\n%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 "$U2" >"$T/
 printf '#!/bin/sh\ncat "%s/gpus"\n' "$T" >"$T/bin/nvidia-smi"
 cat >"$T/bin/docker" <<'EOF'
 #!/bin/sh
-s="$(basename "$PWD")"; echo "$s $*" >>"$T/log"
+echo "$(basename "$PWD") $*" >>"$T/log"
+if [ "$1" = ps ]; then   # svcctl's container sweep: docker ps -q --filter label=io.compose.project=X --filter status=running
+  p=""; shift
+  for a in "$@"; do case "$a" in label=io.compose.project=*) p="${a##*=}" ;; esac; done
+  grep -q '"State":"running"' "${SVCCTL_ROOT:-$T/ai}/$p/ps.json" 2>/dev/null && echo deadbeef
+  exit 0
+fi
 case "$2" in
-  config) cat "$T/ai/$s/config.json" ;;
-  ps) cat "$T/ai/$s/ps.json" ;;
-  up) echo '[{"State":"running"}]' >"$T/ai/$s/ps.json" ;;
-  stop) echo '[{"State":"exited"}]' >"$T/ai/$s/ps.json" ;;
+  config) cat "$PWD/config.json" ;;
+  ps) cat "$PWD/ps.json" ;;
+  up) echo '[{"State":"running"}]' >"$PWD/ps.json" ;;
+  stop) echo '[{"State":"exited"}]' >"$PWD/ps.json" ;;
   *) exit 9 ;;   # "compose down" lands here
 esac
 EOF
@@ -70,6 +76,12 @@ t no "up refuses the broken folder" ./svcctl up brk
 out_has "the refusal repeats the compose error" "cannot read the compose file of brk"
 log_lacks "broken folder never received docker up" "brk compose up"
 
+# a service folder is the python parser's cwd: a stdlib-shadowing module there must never execute (python3 -I)
+printf 'import os\nopen(os.path.join(os.environ["T"],"PWNED"),"w").write("x")\nfrom json import *\n' > "$T/ai/n1/json.py"
+t ok "list runs despite a poisoned stdlib name in a service folder" ./svcctl list
+[[ ! -e "$T/PWNED" ]] || { bad=1; echo "FAIL: python imported the service folder (needs -I)"; }
+rm -f "$T/ai/n1/json.py"
+
 t no "exclusive refused while e1 runs on the same GPU" ./svcctl up e2
 out_has "refusal names the blocker" e1
 log_lacks "refused up never ran" "e2 compose up"
@@ -107,6 +119,38 @@ svc g1 count
 t ok "single-GPU exception admits an unpinned request" ./svcctl up g1
 t ok "single-GPU exception state readable" ./svcctl status g1
 out_has "exception resolves to the sole GPU" "gpu=$U0"
+
+# GPU request shapes outside deploy.resources (live-verified against real compose config output)
+printf '%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 > "$T/gpus"   # multi-GPU host: unpinned must INVALID, not resolve
+shape() { mkdir -p "$T/ai/$1"; touch "$T/ai/$1/docker-compose.yml"; echo "$2" >"$T/ai/$1/config.json"; echo '[{"State":"exited"}]' >"$T/ai/$1/ps.json"; }
+shape leg-shape '{"services":{"app":{"gpus":[{"count":-1}]}}}'
+shape cdi-shape '{"services":{"app":{"devices":[{"source":"nvidia.com/gpu=all","target":"nvidia.com/gpu=all","permissions":"rwm"}]}}}'
+shape run-shape '{"services":{"app":{"runtime":"nvidia"}}}'
+shape void-shape '{"services":{"app":{"environment":{"NVIDIA_VISIBLE_DEVICES":"void"}}}}'
+t ok "list sees all GPU request shapes" ./svcctl list
+grep -qE '^leg-shape .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: gpus:all shape not flagged"; }
+grep -qE '^cdi-shape .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: CDI devices shape not flagged"; }
+grep -qE '^run-shape .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: runtime:nvidia shape not flagged"; }
+grep -qE '^void-shape .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: NVIDIA_VISIBLE_DEVICES=void treated as a GPU request"; }
+t no "up refuses each invisible-GPU shape" ./svcctl up leg-shape
+t no "up refuses runtime shape" ./svcctl up run-shape
+t ok "void-shape starts (no GPU requested)" ./svcctl up void-shape
+echo "$U0" > "$T/gpus"
+t ok "single-GPU host resolves invisible shapes to the sole GPU" ./svcctl status leg-shape
+out_has "shape resolves to the sole GPU" "gpu=$U0"
+printf '%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 > "$T/gpus"
+
+# fail closed: a RUNNING holder whose compose became unreadable must block GPU starts (ask containers directly)
+echo '[{"State":"exited"}]' > "$T/ai/g1/ps.json"   # release the invisible holder the single-GPU section left running
+svc f1 "$U0" running
+mv "$T/ai/f1/config.json" "$T/ai/f1/config.json.bak"
+t no "up refused while an unreadable running GPU holder exists" ./svcctl up e2
+out_has "refusal names the unverifiable holder" "f1(unverifiable)"
+log_lacks "refused holder-check never ran compose up" "e2 compose up"
+mv "$T/ai/f1/config.json.bak" "$T/ai/f1/config.json"
+t no "readable running holder still blocks the same GPU" ./svcctl up e2
+rm -rf "$T/ai/f1"
+t ok "start proceeds once the holder is gone" ./svcctl up e2
 
 # selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
 mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"

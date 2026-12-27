@@ -1,11 +1,19 @@
 #!/usr/bin/env bash
-# Installs the pinned OliveTin and svcctl from this checkout. Run: sudo ./install.sh [--regen-secrets]
-# Existing /etc/OliveTin/olivetin.env is kept unless --regen-secrets.
+# Installs the pinned OliveTin and svcctl from this checkout. Run: sudo ./install.sh [--regen-secrets] [--regen-config]
+# Existing /etc/OliveTin/olivetin.env is kept unless --regen-secrets; existing /etc/OliveTin/config.yaml unless --regen-config.
 set -euo pipefail
 VER=3000.24.1
 SHA=6bb029bd0402fce7cc503b36563bfea0c4da96a025f5813f72f2eadfcffb40e3
 cd "$(dirname "$0")"
 [[ $EUID -eq 0 ]] || { echo "run with sudo" >&2; exit 1; }
+regen_secrets=false; regen_config=false
+for flag in "$@"; do
+  case "$flag" in
+    --regen-secrets) regen_secrets=true ;;
+    --regen-config) regen_config=true ;;
+    *) echo "unknown flag: $flag" >&2; exit 1 ;;
+  esac
+done
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 
 curl -fsSL -o "$tmp/ot.deb" "https://github.com/OliveTin/OliveTin/releases/download/$VER/OliveTin_linux_amd64.deb"
@@ -16,18 +24,24 @@ id svcapi >/dev/null 2>&1 || useradd --system --shell /usr/sbin/nologin svcapi
 install -D -o root -g root -m 755 svcctl /srv/tools/svcctl
 visudo -cf sudoers/svcapi
 install -o root -g root -m 440 sudoers/svcapi /etc/sudoers.d/svcapi
-install -o root -g root -m 644 olivetin/config.yaml /etc/OliveTin/config.yaml
+# Operator-edited config.yaml survives re-runs; --regen-config (or a fresh install) overwrites.
+if [[ "$regen_config" == true || ! -f /etc/OliveTin/config.yaml ]]; then
+  install -o root -g root -m 644 olivetin/config.yaml /etc/OliveTin/config.yaml
+else
+  echo "note: keeping existing /etc/OliveTin/config.yaml (use --regen-config to overwrite)" >&2
+fi
 install -D -o root -g root -m 644 systemd/OliveTin.service.d/override.conf /etc/systemd/system/OliveTin.service.d/override.conf
 install -d -o root -g svcapi -m 750 /etc/OliveTin/entities
 
 # Operator-selectable service root (svcctl sources this; edit it to relocate /srv/ai). Never clobber operator edits.
 [[ -f /etc/svcctl.conf ]] || install -o root -g root -m 644 /dev/null /etc/svcctl.conf
 grep -q '^SVCCTL_ROOT=' /etc/svcctl.conf || echo 'SVCCTL_ROOT=/srv/ai' >>/etc/svcctl.conf
+# shellcheck source=/dev/null   # operator config file, not a shippable input
 . /etc/svcctl.conf
 install -d -o root -g root -m 755 "${SVCCTL_ROOT:-/srv/ai}"
 
 env_ok=false
-if [[ "${1:-}" != --regen-secrets && -f /etc/OliveTin/olivetin.env ]]; then
+if [[ "$regen_secrets" != true && -f /etc/OliveTin/olivetin.env ]]; then
   env_ok=true
   for v in OLIVETIN_HERMES_KEY OLIVETIN_OPERATOR_KEY OLIVETIN_OPERATOR_PASSWORD_HASH; do
     grep -q "^$v=" /etc/OliveTin/olivetin.env || env_ok=false

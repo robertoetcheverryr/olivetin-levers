@@ -7,6 +7,7 @@ export LC_ALL=C   # so [A-Za-z] in the name check means ASCII only
 SVCCTL_CONF="${SVCCTL_CONF:-/etc/svcctl.conf}"                    # operator config: selects the service root
 if [[ -r "$SVCCTL_CONF" ]]; then
   _conf_saved_root="${SVCCTL_ROOT:-}"
+  # shellcheck source=/dev/null   # operator config file, not a shippable input
   . "$SVCCTL_CONF"   # root-owned file: editing it is already root-equivalent, so sourcing is no new privilege
   SVCCTL_ROOT="${_conf_saved_root:-$SVCCTL_ROOT}"                 # caller env wins over conf (test knob beats prod knob)
 fi
@@ -46,11 +47,21 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
             else:
                 unpinned = True
     for t in str(as_map(svc.get("environment")).get("NVIDIA_VISIBLE_DEVICES") or "").split(","):
+        if t.strip().lower() in ("void", "none"):
+            continue  # explicit no-GPU
         if t.strip():
             if UUID.match(t.strip()):
                 ids.add(t.strip())
             else:
                 unpinned = True
+    if str(svc.get("runtime") or "").lower() == "nvidia":
+        unpinned = True  # the nvidia runtime hands every GPU in, invisible to us
+    for g in svc.get("gpus") or []:
+        if isinstance(g, dict):
+            unpinned = True  # `gpus: all` renders as [{"count": -1}] (live-verified compose output)
+    for dv in svc.get("devices") or []:
+        if isinstance(dv, dict) and "nvidia" in str(dv.get("source", "")).lower():
+            unpinned = True  # service-level CDI device, e.g. nvidia.com/gpu=all
     if unpinned:
         if len(host) == 1:  # the single-GPU exception
             ids.add(host[0])
@@ -86,7 +97,7 @@ load() {
   local out excl errf
   [[ -f "$ROOT/$1/docker-compose.yml" ]] || return 1
   errf="$(mktemp)"
-  if out="$(cd "$ROOT/$1" && docker compose config --format json 2>"$errf" | python3 -c "$PY_CFG" "$HOST_GPUS" 2>>"$errf")"; then
+  if out="$(cd "$ROOT/$1" && docker compose config --format json 2>"$errf" | python3 -I -c "$PY_CFG" "$HOST_GPUS" 2>>"$errf")"; then
     rm -f "$errf"
   else
     # a broken compose is data, not death: flag the folder, keep every other service reachable
@@ -115,7 +126,7 @@ discover() {
 state() {
   local out
   out="$(cd "$ROOT/$1" && docker compose ps --format json)" || die "docker compose ps failed in $1"
-  ST="$(python3 -c "$PY_PS" <<<"$out")" || die "cannot parse the ps output of $1"
+  ST="$(python3 -I -c "$PY_PS" <<<"$out")" || die "cannot parse the ps output of $1"
 }
 
 line() {
@@ -155,6 +166,22 @@ cmd_up() {
     state "$y"
     [[ "$ST" == running ]] && blockers+=" $y"
   done
+  # fail closed on GPU holders we cannot read: broken compose, flagged service, or excluded after start.
+  # Containers are asked directly (project label), so an unreadable compose file cannot hide a running holder.
+  if [[ -n "${GPUS[$x]}" ]]; then
+    local proj
+    for y in "$ROOT"/*/; do
+      y="${y%/}"; y="${y##*/}"
+      valid "$y" || continue
+      [[ "$y" != "$x" ]] || continue
+      [[ -f "$ROOT/$y/docker-compose.yml" ]] || continue
+      case " ${NAMES[*]-} " in
+        *" $y "*) [[ -n "${BROKEN[$y]:-}${NOTE[$y]}" ]] || continue ;;   # readable ones went through the overlap check
+      esac
+      proj="${y,,}"   # compose default project = lowercased folder name
+      [[ -z "$(docker ps -q --filter "label=io.compose.project=$proj" --filter status=running 2>/dev/null)" ]] || blockers+=" $y(unverifiable)"
+    done
+  fi
   [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (svcctl down <name> first)"
   (cd "$ROOT/$x" && docker compose up -d)
 }
