@@ -11,11 +11,18 @@ printf '#!/bin/sh\ncat "%s/gpus"\n' "$T" >"$T/bin/nvidia-smi"
 cat >"$T/bin/docker" <<'EOF'
 #!/bin/sh
 echo "$(basename "$PWD") $*" >>"$T/log"
-if [ "$1" = ps ]; then   # svcctl's container sweep: docker ps -q --filter status=running --filter label=com.docker.compose.project.working_dir=<folder>
+if [ "$1" = ps ]; then   # svcctl's container sweep; the fake refuses to agree with anything but the full production filter set
   if [ -n "${SVCCTL_FAKE_PS_FAIL:-}" ]; then echo "fake: cannot connect to the daemon" >&2; exit 1; fi
-  d=""; shift
-  for a in "$@"; do case "$a" in "label=com.docker.compose.project.working_dir="*) d="${a#label=com.docker.compose.project.working_dir=}" ;; esac; done
-  grep -q '"State":"running"' "$d/ps.json" 2>/dev/null && echo deadbeef
+  d=""; st=0; lab=0; shift
+  for a in "$@"; do
+    case "$a" in
+      status=running|status=restarting|status=paused) st=$((st+1)) ;;
+      label=com.docker.compose.project.working_dir=*) lab=$((lab+1)); d="${a#label=com.docker.compose.project.working_dir=}" ;;
+      label=*) echo "fake: unexpected label filter: $a" >&2; exit 9 ;;
+    esac
+  done
+  { [ "$st" -ge 3 ] && [ "$lab" -ge 1 ]; } || { echo "fake: sweep sent st=$st status / lab=$lab label filters" >&2; exit 9; }
+  grep -qE '"State":"(running|restarting|paused)"' "$d/ps.json" 2>/dev/null && echo deadbeef
   exit 0
 fi
 case "$2" in
@@ -114,6 +121,11 @@ t no "refresh dies on an unreadable service state" ./svcctl refresh
 [[ -z "$(find "$T/ent" -name '.services.*' -print -quit)" ]] || { bad=1; echo "FAIL: refresh leaked a temp file after a mid-loop failure"; }
 rm -rf "$T/ai/z1"
 
+# a docker query failure must refuse even with NO other blocker: brk/bad are the only sweep targets here
+t no "docker query failure refuses without any other blocker" env SVCCTL_FAKE_PS_FAIL=1 ./svcctl up e2
+out_has "query failure refuses naming docker as the cause" "cannot query docker for"
+log_lacks "query failure never reached compose up" "e2 compose up"
+
 # single-GPU host: an unpinned GPU request resolves to the only GPU instead of being refused
 echo "$U0" >"$T/gpus"              # nvidia-smi is re-read by each svcctl call: the host now has exactly one GPU
 svc g1 count
@@ -141,6 +153,25 @@ grep -qE "^pin-run .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: runtime:nvidia +
 grep -qE "^pin-gpus .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: gpus dict with device_ids not read as pinned"; }
 grep -qE "^pin-cdi .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: CDI device with uuid not read as pinned"; }
 grep -qE '^run-void .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: runtime:nvidia + void treated as a GPU request"; }
+# hard grants outrank pins and void: compose ACCEPTS these mixes (live-verified on compose v5.6.0)
+shape mix-hard '{"services":{"app":{"gpus":[{"count":-1}],"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","capabilities":["gpu"],"device_ids":["'"$U0"'"]}]}}}}}}'
+shape dev-cls '{"services":{"app":{"devices":[{"source":"/dev/nvidia0","target":"/dev/nvidia0","permissions":"rwm"}]}}}'
+shape void-grant '{"services":{"app":{"gpus":[{"count":-1}],"environment":{"NVIDIA_VISIBLE_DEVICES":"void"}}}}'
+shape none-shape '{"services":{"app":{"environment":{"NVIDIA_VISIBLE_DEVICES":"none"}}}}'
+shape nvd-all '{"services":{"app":{"environment":{"NVIDIA_VISIBLE_DEVICES":"all"}}}}'
+shape lbl-uuid '{"services":{"app":{"labels":{"note":"'"$U0"'"}},"environment":{"MY":"'"$U0"'"}}}'
+t ok "list sees hard-grant mixes and negatives" ./svcctl list
+grep -qE '^mix-hard .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: gpus:all beside device_ids not flagged"; }
+grep -qE '^dev-cls .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: classic /dev/nvidia passthrough not flagged"; }
+grep -qE '^void-grant .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: void did not lose against a hard grant"; }
+grep -qE '^none-shape .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: NVIDIA_VISIBLE_DEVICES=none treated as a request"; }
+grep -qE '^nvd-all .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: NVIDIA_VISIBLE_DEVICES=all not flagged"; }
+grep -qE '^lbl-uuid .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: UUID outside GPU fields treated as a pin"; }
+# single-GPU host resolves every unresolved shape (nvidia-smi is re-read per call)
+echo "$U0" > "$T/gpus"
+t ok "single-GPU list" ./svcctl list
+for s in leg-shape cdi-shape run-shape nvd-all mix-hard dev-cls void-grant; do grep -qE "^$s .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: single-GPU exception missed $s"; }; done
+printf '%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 > "$T/gpus"
 t no "up refuses each invisible-GPU shape" ./svcctl up leg-shape
 t no "up refuses runtime shape" ./svcctl up run-shape
 t ok "void-shape starts (no GPU requested)" ./svcctl up void-shape
@@ -151,12 +182,19 @@ printf '%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 > "$T/gpus"
 
 # fail closed: a RUNNING holder whose compose became unreadable must block GPU starts (ask containers directly)
 echo '[{"State":"exited"}]' > "$T/ai/g1/ps.json"   # release the invisible holder the single-GPU section left running
+# pinned services really refuse each other when started, and state() handles both compose ps output forms
+t ok "up starts a runtime-pinned service" ./svcctl up pin-run
+log_has "up passed -d to compose" "pin-run compose up -d"
+t no "a second service pinned to the same GPU is refused while it runs" ./svcctl up pin-gpus
+echo '{"State":"restarting"}' > "$T/ai/pin-run/ps.json"
+t ok "dict-form compose ps readable" ./svcctl status pin-run; out_has "restarting counts as running" running
+printf '{"State":"running"}\n{"State":"exited"}\n' > "$T/ai/pin-run/ps.json"
+t ok "json-lines compose ps parsed" ./svcctl status pin-run; out_has "json-lines state running" running
+t ok "down releases the pinned service" ./svcctl down pin-run
 svc f1 "$U0" running
 mv "$T/ai/f1/config.json" "$T/ai/f1/config.json.bak"
 t no "up refused while an unreadable running GPU holder exists" ./svcctl up e2
 out_has "refusal names the unverifiable holder" "f1(unverifiable)"
-t no "a docker query failure is never read as nothing-running" env SVCCTL_FAKE_PS_FAIL=1 ./svcctl up e2
-out_has "query failure refuses naming docker as the cause" "cannot query docker"
 log_lacks "refused holder-check never ran compose up" "e2 compose up"
 mv "$T/ai/f1/config.json.bak" "$T/ai/f1/config.json"
 t no "readable running holder still blocks the same GPU" ./svcctl up e2

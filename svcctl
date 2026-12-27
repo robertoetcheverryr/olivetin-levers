@@ -12,6 +12,7 @@ if [[ -r "$SVCCTL_CONF" ]]; then
   SVCCTL_ROOT="${_conf_saved_root:-$SVCCTL_ROOT}"                 # caller env wins over conf (test knob beats prod knob)
 fi
 ROOT="${SVCCTL_ROOT:-/srv/ai}"                                      # default; set SVCCTL_ROOT in $SVCCTL_CONF to relocate
+ROOT="$(realpath -m "$ROOT" 2>/dev/null || printf '%s' "$ROOT")"    # absolute: compose labels absolute working_dir; a relative root would never match them
 ENTITIES="${SVCCTL_ENTITIES:-/etc/OliveTin/entities/services.json}"  # conf can relocate too
 LOCK="${SVCCTL_LOCK:-/run/lock/svcctl.lock}"                        # same; up/down never run without root outside sudo
 
@@ -36,7 +37,7 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
     labels = as_map(svc.get("labels"))
     excl |= str(labels.get("svcctl.exclude")).lower() == "true"
     shared |= str(labels.get("svcctl.shared")).lower() == "true"
-    ids, loose, no_gpu = set(), False, False   # ids: UUIDs named by GPU fields; loose: a GPU request that names none; no_gpu: explicit void/none
+    ids, hard, runtime_n, no_gpu = set(), False, False, False   # ids: UUIDs named by GPU fields; hard: a shape that GRANTS beyond view (count/all/index/CDI-all//dev-nvidia) — unpinned even if other fields name UUIDs; runtime_n: soft request, satisfied by any ids; no_gpu: explicit void/none (cancels only the soft request)
     devs = (((svc.get("deploy") or {}).get("resources") or {}).get("reservations") or {}).get("devices") or []
     for d in [devs] if isinstance(devs, dict) else devs:  # shortcut: devices layout unverified, accept a single dict too
         if not (d.get("device_ids") or "gpu" in (d.get("capabilities") or [])):
@@ -46,22 +47,22 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
                 if UUID.match(str(i)):
                     ids.add(i)
                 else:
-                    loose = True  # non-UUID id (index, device name): selection happens outside our view
+                    hard = True  # non-UUID id (index, device name): selection happens outside our view
         else:
-            loose = True  # capabilities:[gpu] with no ids: the runtime picks
+            hard = True  # capabilities:[gpu] with no ids: the runtime picks
     for t in str(as_map(svc.get("environment")).get("NVIDIA_VISIBLE_DEVICES") or "").split(","):
         s = t.strip().lower()
         if s in ("void", "none"):
-            no_gpu = True  # explicit no-GPU; wins over a bare runtime: nvidia
+            no_gpu = True  # explicit no-GPU: cancels a bare runtime: nvidia, never a hard grant elsewhere
             continue
         if not s:
             continue
         if UUID.match(t.strip()):
             ids.add(t.strip())
         else:
-            loose = True  # "all", an index or device name: selection happens outside our view
+            hard = True  # "all", an index or device name: selection happens outside our view
     if str(svc.get("runtime") or "").lower() == "nvidia":
-        loose = True  # the nvidia runtime exposes GPUs; the service is pinned only if a field names UUIDs
+        runtime_n = True  # soft request: satisfied when any GPU field names UUIDs (the common runtime+NVD pin)
     for g in svc.get("gpus") or []:
         if isinstance(g, dict):
             if g.get("device_ids"):
@@ -69,23 +70,26 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
                     if UUID.match(str(i)):
                         ids.add(i)
                     else:
-                        loose = True
+                        hard = True
             else:
-                loose = True  # `gpus: all` renders as [{"count": -1}] (live-verified compose output)
+                hard = True  # `gpus: all` renders as [{"count": -1}] (live-verified compose output); compose ACCEPTS this alongside device_ids, so it outranks pins
         elif isinstance(g, str):
             if UUID.match(g):
                 ids.add(g)
             else:
-                loose = True
-    for dv in svc.get("devices") or []:  # service-level CDI devices count only under the exact nvidia CDI prefix
+                hard = True
+    for dv in svc.get("devices") or []:
         s = str((dv.get("source") if isinstance(dv, dict) else dv) or "")
-        if s.lower().startswith("nvidia.com/gpu="):
+        sl = s.lower()
+        if sl.startswith("nvidia.com/gpu="):  # service-level CDI devices count only under the exact nvidia CDI prefix
             q = s.split("=", 1)[1]
             if UUID.match(q):
                 ids.add(q)
             else:
-                loose = True  # nvidia.com/gpu=all or a named CDI device: not a UUID pin
-    if loose and not ids and not no_gpu:  # unpinned request: loose matters only when nothing named a UUID
+                hard = True  # nvidia.com/gpu=all or a named CDI device: not a UUID pin
+        elif "/dev/nvidia" in sl or (isinstance(dv, dict) and "/dev/nvidia" in str(dv.get("target") or "").lower()):
+            hard = True  # classic host-device passthrough (/dev/nvidia0 etc.): real GPU access the pin system cannot name
+    if hard or (runtime_n and not ids and not no_gpu):  # hard grants count even when other fields pin UUIDs
         if len(host) == 1:  # the single-GPU exception
             ids.add(host[0])
         else:
@@ -192,28 +196,32 @@ cmd_up() {
   # fail closed on GPU holders we cannot read: broken compose, flagged service, or excluded after start.
   # Containers are asked directly (project label), so an unreadable compose file cannot hide a running holder.
   if [[ -n "${GPUS[$x]}" ]]; then
-    local q dirp rp
+    local q dirp rp errf
+    errf="$(mktemp)"   # docker's stderr goes here, never into q: a warning line must not read as a container ID
     for y in "$ROOT"/*/; do
       y="${y%/}"; y="${y##*/}"
       valid "$y" || continue
       [[ "$y" != "$x" ]] || continue
       dirp="$ROOT/$y"
+      # Sweep targets folders the service model cannot vouch for: outside NAMES (unreadable to the caller,
+      # excluded after start, no compose) or flagged BROKEN/NOTE. Clean readable folders stay on the overlap
+      # check: querying folders whose PARSED gpu set is empty would falsely block legitimate running
+      # no-GPU services (n2 in the suite) — parser gaps are fixed in the parser, not papered over here.
       case " ${NAMES[*]-} " in
-        # readable+parseable ones went through the overlap check; folders outside NAMES (unreadable to the
-        # caller, no compose file, or excluded after start) go to the containers directly: reading their
-        # compose is exactly what cannot be trusted. An extra query for a stray dir returns empty.
         *" $y "*) [[ -n "${BROKEN[$y]:-}${NOTE[$y]}" ]] || continue ;;   # readable ones went through the overlap check
       esac
-      # compose labels the folder it ran in (com.docker.compose.project.working_dir): immune to `name:` and -p overrides.
-      # The daemon may have seen the symlinked or resolved form of the path, so match either (repeated same-key filters OR).
+      # com.docker.compose.project.working_dir is the folder compose ran in: immune to `name:`/-p overrides.
+      # The daemon may have seen the symlinked or resolved path form, so match either (same-key filters OR).
+      # paused/restarting count too: they hold or immediately reclaim VRAM (state() counts restarting as running).
       rp="$(realpath "$dirp" 2>/dev/null || printf '%s' "$dirp")"
-      if ! q="$(docker ps -q --filter status=running \
+      if ! q="$(docker ps -q --filter status=running --filter status=restarting --filter status=paused \
                   --filter "label=com.docker.compose.project.working_dir=$dirp" \
-                  --filter "label=com.docker.compose.project.working_dir=$rp" 2>&1)"; then
-        die "refusing to start $x: cannot query docker for $y: $(printf '%s' "$q" | head -n1)"
+                  --filter "label=com.docker.compose.project.working_dir=$rp" 2>"$errf")"; then
+        die "refusing to start $x: cannot query docker for $y: $(head -n1 "$errf")"
       fi
       [[ -z "$q" ]] || blockers+=" $y(unverifiable)"
     done
+    rm -f "$errf"
   fi
   [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (svcctl down <name> first)"
   (cd "$ROOT/$x" && docker compose up -d)
