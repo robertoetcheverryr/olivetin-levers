@@ -36,33 +36,56 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
     labels = as_map(svc.get("labels"))
     excl |= str(labels.get("svcctl.exclude")).lower() == "true"
     shared |= str(labels.get("svcctl.shared")).lower() == "true"
-    ids, unpinned = set(), False
+    ids, loose, no_gpu = set(), False, False   # ids: UUIDs named by GPU fields; loose: a GPU request that names none; no_gpu: explicit void/none
     devs = (((svc.get("deploy") or {}).get("resources") or {}).get("reservations") or {}).get("devices") or []
     for d in [devs] if isinstance(devs, dict) else devs:  # shortcut: devices layout unverified, accept a single dict too
         if not (d.get("device_ids") or "gpu" in (d.get("capabilities") or [])):
-            continue
-        for i in d.get("device_ids") or [None]:
-            if i and UUID.match(str(i)):
-                ids.add(i)
-            else:
-                unpinned = True
+            continue  # a device entry without ids and without the gpu capability is not a GPU request
+        if d.get("device_ids"):
+            for i in d["device_ids"]:
+                if UUID.match(str(i)):
+                    ids.add(i)
+                else:
+                    loose = True  # non-UUID id (index, device name): selection happens outside our view
+        else:
+            loose = True  # capabilities:[gpu] with no ids: the runtime picks
     for t in str(as_map(svc.get("environment")).get("NVIDIA_VISIBLE_DEVICES") or "").split(","):
-        if t.strip().lower() in ("void", "none"):
-            continue  # explicit no-GPU
-        if t.strip():
-            if UUID.match(t.strip()):
-                ids.add(t.strip())
-            else:
-                unpinned = True
+        s = t.strip().lower()
+        if s in ("void", "none"):
+            no_gpu = True  # explicit no-GPU; wins over a bare runtime: nvidia
+            continue
+        if not s:
+            continue
+        if UUID.match(t.strip()):
+            ids.add(t.strip())
+        else:
+            loose = True  # "all", an index or device name: selection happens outside our view
     if str(svc.get("runtime") or "").lower() == "nvidia":
-        unpinned = True  # the nvidia runtime hands every GPU in, invisible to us
+        loose = True  # the nvidia runtime exposes GPUs; the service is pinned only if a field names UUIDs
     for g in svc.get("gpus") or []:
         if isinstance(g, dict):
-            unpinned = True  # `gpus: all` renders as [{"count": -1}] (live-verified compose output)
-    for dv in svc.get("devices") or []:
-        if isinstance(dv, dict) and "nvidia" in str(dv.get("source", "")).lower():
-            unpinned = True  # service-level CDI device, e.g. nvidia.com/gpu=all
-    if unpinned:
+            if g.get("device_ids"):
+                for i in g["device_ids"]:
+                    if UUID.match(str(i)):
+                        ids.add(i)
+                    else:
+                        loose = True
+            else:
+                loose = True  # `gpus: all` renders as [{"count": -1}] (live-verified compose output)
+        elif isinstance(g, str):
+            if UUID.match(g):
+                ids.add(g)
+            else:
+                loose = True
+    for dv in svc.get("devices") or []:  # service-level CDI devices count only under the exact nvidia CDI prefix
+        s = str((dv.get("source") if isinstance(dv, dict) else dv) or "")
+        if s.lower().startswith("nvidia.com/gpu="):
+            q = s.split("=", 1)[1]
+            if UUID.match(q):
+                ids.add(q)
+            else:
+                loose = True  # nvidia.com/gpu=all or a named CDI device: not a UUID pin
+    if loose and not ids and not no_gpu:  # unpinned request: loose matters only when nothing named a UUID
         if len(host) == 1:  # the single-GPU exception
             ids.add(host[0])
         else:
@@ -169,17 +192,27 @@ cmd_up() {
   # fail closed on GPU holders we cannot read: broken compose, flagged service, or excluded after start.
   # Containers are asked directly (project label), so an unreadable compose file cannot hide a running holder.
   if [[ -n "${GPUS[$x]}" ]]; then
-    local proj
+    local q dirp rp
     for y in "$ROOT"/*/; do
       y="${y%/}"; y="${y##*/}"
       valid "$y" || continue
       [[ "$y" != "$x" ]] || continue
-      [[ -f "$ROOT/$y/docker-compose.yml" ]] || continue
+      dirp="$ROOT/$y"
       case " ${NAMES[*]-} " in
+        # readable+parseable ones went through the overlap check; folders outside NAMES (unreadable to the
+        # caller, no compose file, or excluded after start) go to the containers directly: reading their
+        # compose is exactly what cannot be trusted. An extra query for a stray dir returns empty.
         *" $y "*) [[ -n "${BROKEN[$y]:-}${NOTE[$y]}" ]] || continue ;;   # readable ones went through the overlap check
       esac
-      proj="${y,,}"   # compose default project = lowercased folder name
-      [[ -z "$(docker ps -q --filter "label=io.compose.project=$proj" --filter status=running 2>/dev/null)" ]] || blockers+=" $y(unverifiable)"
+      # compose labels the folder it ran in (com.docker.compose.project.working_dir): immune to `name:` and -p overrides.
+      # The daemon may have seen the symlinked or resolved form of the path, so match either (repeated same-key filters OR).
+      rp="$(realpath "$dirp" 2>/dev/null || printf '%s' "$dirp")"
+      if ! q="$(docker ps -q --filter status=running \
+                  --filter "label=com.docker.compose.project.working_dir=$dirp" \
+                  --filter "label=com.docker.compose.project.working_dir=$rp" 2>&1)"; then
+        die "refusing to start $x: cannot query docker for $y: $(printf '%s' "$q" | head -n1)"
+      fi
+      [[ -z "$q" ]] || blockers+=" $y(unverifiable)"
     done
   fi
   [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (svcctl down <name> first)"

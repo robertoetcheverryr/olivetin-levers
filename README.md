@@ -23,8 +23,8 @@ If any service of a compose file has the label, the whole folder does. See [exam
 
 ## GPU rules
 
-svcctl runs `docker compose config --format json` in the folder and collects GPU UUIDs from all its services:
-`deploy.resources.reservations.devices[].device_ids` and `NVIDIA_VISIBLE_DEVICES` (map or list form). Anything else that asks for GPUs — service-level `gpus:`, service-level CDI `devices:` (`nvidia.com/gpu=...`), `runtime: nvidia`, or an entry without a UUID — requests every GPU, invisible to the pin system, and counts as a request without a UUID. `NVIDIA_VISIBLE_DEVICES` of `void` or `none` requests no GPU at all.
+svcctl runs `docker compose config --format json` in the folder and collects GPU UUIDs from the GPU fields of every service:
+`deploy.resources.reservations.devices[].device_ids`, `NVIDIA_VISIBLE_DEVICES` (map or list form), `gpus:` entries carrying `device_ids`, and CDI `devices:` sources of the exact form `nvidia.com/gpu=<UUID>` (`runtime: nvidia` together with UUIDs in any of these is a normal pinned service). A GPU request that names no UUID anywhere — `gpus: all`, `count: 1/all`, `NVIDIA_VISIBLE_DEVICES=all` or an index, only `capabilities: [gpu]`, CDI `nvidia.com/gpu=all`, bare `runtime: nvidia` — requests GPUs outside the pin system and counts as a request without a UUID. A UUID that appears only in labels, unrelated environment variables, or non-nvidia device sources is not a GPU request. `NVIDIA_VISIBLE_DEVICES` of `void` or `none` requests no GPU at all, also alongside `runtime: nvidia`.
 
 - Pin by UUID (`nvidia-smi --query-gpu=name,uuid --format=csv,noheader`).
 - **Exception:** if the host has exactly one GPU, a request without a UUID (`count: 1`, `count: all`, `NVIDIA_VISIBLE_DEVICES=all`
@@ -39,7 +39,7 @@ svcctl runs `docker compose config --format json` in the folder and collects GPU
 both shared. Running means compose state `running` or `restarting`. Nothing is stopped for you. `down` is
 `docker compose stop`, never `down`. Starts take a single system lock (`/run/lock/svcctl.lock`) from the exclusivity check
 through `up -d`, so two simultaneous starts of one GPU can never both pass; `down` deliberately takes no lock so it is never
-blocked behind a long image pull. When the target requests GPUs, every other folder is additionally asked for running containers directly (`docker ps` by project label): a folder whose compose file became unreadable cannot hide a GPU holder — it blocks as `<name>(unverifiable)`.
+blocked behind a long image pull. When the target requests GPUs, every other folder is additionally asked for running containers directly (`docker ps` filtered by Compose's `com.docker.compose.project.working_dir` label, so a `name:` override cannot hide a holder); if the query itself fails, `up` refuses rather than reading "no output" as "nothing running": a folder whose compose became unreadable cannot hide a GPU holder — it blocks as `<name>(unverifiable)`.
 
 ## Commands
 
@@ -59,7 +59,7 @@ the state shown in OliveTin is as of the last refresh.
 
 ```bash
 git clone --branch v0.1.1 https://github.com/robertoetcheverryr/olivetin-levers.git
-cd olivetin-levers && printf '%s\n' "9012f4e73e9b144a6bd1c965cf9a66250332016af75dfeb160cc295fed6da444  svcctl" "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  sudoers/svcapi" "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
+cd olivetin-levers && printf '%s\n' "8bfb0a365d342cc064dc35050465093b486619e2275bd9b53a4ce442e9677064  svcctl" "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  sudoers/svcapi" "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
 ```
 
 Read `install.sh` first (about 40 lines). It asks for the operator password (not echoed) and generates the API keys on the host.
@@ -85,7 +85,7 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 3. svcctl:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.1/svcctl && echo "9012f4e73e9b144a6bd1c965cf9a66250332016af75dfeb160cc295fed6da444  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.1/svcctl && echo "8bfb0a365d342cc064dc35050465093b486619e2275bd9b53a4ce442e9677064  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
 ```
 
 4. sudoers (syntax-checked first):
@@ -158,7 +158,7 @@ Secrets live only in `/etc/OliveTin/olivetin.env` (`root:svcapi` 640). OliveTin'
 `bash tests/check.sh` is the offline self-check: a fake docker and nvidia-smi, no root, Docker or GPU needed.
 CI (badge above) runs on every push and pull request: `shellcheck`, `bash -n`, and a `visudo -cf` check of the
 sudoers file, the self-check in Debian 13 and Ubuntu 24.04 containers as root and as an unprivileged user, an
-end-to-end pass against real Docker Compose v2 (start, state, refresh, stop, both GPU declaration shapes parsed
+end-to-end pass against real Docker Compose v2 (start, state, refresh, stop, every GPU declaration shape parsed
 from real `compose config` output, a broken compose folder surfacing as `INVALID` without touching the others), and a gate that pairs each of the four installed files' current sha256 with
 the name it is pinned under in the commands above (the OliveTin package sha256 is pinned in the README but only
 its release URL is checked to exist). All actions and images CI uses are pinned to commit SHAs and digests.

@@ -11,10 +11,11 @@ printf '#!/bin/sh\ncat "%s/gpus"\n' "$T" >"$T/bin/nvidia-smi"
 cat >"$T/bin/docker" <<'EOF'
 #!/bin/sh
 echo "$(basename "$PWD") $*" >>"$T/log"
-if [ "$1" = ps ]; then   # svcctl's container sweep: docker ps -q --filter label=io.compose.project=X --filter status=running
-  p=""; shift
-  for a in "$@"; do case "$a" in label=io.compose.project=*) p="${a##*=}" ;; esac; done
-  grep -q '"State":"running"' "${SVCCTL_ROOT:-$T/ai}/$p/ps.json" 2>/dev/null && echo deadbeef
+if [ "$1" = ps ]; then   # svcctl's container sweep: docker ps -q --filter status=running --filter label=com.docker.compose.project.working_dir=<folder>
+  if [ -n "${SVCCTL_FAKE_PS_FAIL:-}" ]; then echo "fake: cannot connect to the daemon" >&2; exit 1; fi
+  d=""; shift
+  for a in "$@"; do case "$a" in "label=com.docker.compose.project.working_dir="*) d="${a#label=com.docker.compose.project.working_dir=}" ;; esac; done
+  grep -q '"State":"running"' "$d/ps.json" 2>/dev/null && echo deadbeef
   exit 0
 fi
 case "$2" in
@@ -127,11 +128,19 @@ shape leg-shape '{"services":{"app":{"gpus":[{"count":-1}]}}}'
 shape cdi-shape '{"services":{"app":{"devices":[{"source":"nvidia.com/gpu=all","target":"nvidia.com/gpu=all","permissions":"rwm"}]}}}'
 shape run-shape '{"services":{"app":{"runtime":"nvidia"}}}'
 shape void-shape '{"services":{"app":{"environment":{"NVIDIA_VISIBLE_DEVICES":"void"}}}}'
+shape pin-run '{"services":{"app":{"runtime":"nvidia","environment":{"NVIDIA_VISIBLE_DEVICES":"'"$U0"'"}}}}'
+shape pin-gpus '{"services":{"app":{"gpus":[{"device_ids":["'"$U0"'"]}]}}}'
+shape pin-cdi '{"services":{"app":{"devices":[{"source":"nvidia.com/gpu='"$U0"'","target":"/dev/x","permissions":"rwm"}]}}}'
+shape run-void '{"services":{"app":{"runtime":"nvidia","environment":{"NVIDIA_VISIBLE_DEVICES":"void"}}}}'
 t ok "list sees all GPU request shapes" ./svcctl list
 grep -qE '^leg-shape .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: gpus:all shape not flagged"; }
 grep -qE '^cdi-shape .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: CDI devices shape not flagged"; }
 grep -qE '^run-shape .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: runtime:nvidia shape not flagged"; }
 grep -qE '^void-shape .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: NVIDIA_VISIBLE_DEVICES=void treated as a GPU request"; }
+grep -qE "^pin-run .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: runtime:nvidia + NVIDIA_VISIBLE_DEVICES uuid not read as pinned"; }
+grep -qE "^pin-gpus .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: gpus dict with device_ids not read as pinned"; }
+grep -qE "^pin-cdi .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: CDI device with uuid not read as pinned"; }
+grep -qE '^run-void .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: runtime:nvidia + void treated as a GPU request"; }
 t no "up refuses each invisible-GPU shape" ./svcctl up leg-shape
 t no "up refuses runtime shape" ./svcctl up run-shape
 t ok "void-shape starts (no GPU requested)" ./svcctl up void-shape
@@ -146,6 +155,8 @@ svc f1 "$U0" running
 mv "$T/ai/f1/config.json" "$T/ai/f1/config.json.bak"
 t no "up refused while an unreadable running GPU holder exists" ./svcctl up e2
 out_has "refusal names the unverifiable holder" "f1(unverifiable)"
+t no "a docker query failure is never read as nothing-running" env SVCCTL_FAKE_PS_FAIL=1 ./svcctl up e2
+out_has "query failure refuses naming docker as the cause" "cannot query docker"
 log_lacks "refused holder-check never ran compose up" "e2 compose up"
 mv "$T/ai/f1/config.json.bak" "$T/ai/f1/config.json"
 t no "readable running holder still blocks the same GPU" ./svcctl up e2
