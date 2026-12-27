@@ -1,5 +1,8 @@
 # olivetin-levers
 
+[![CI](https://github.com/robertoetcheverryr/olivetin-levers/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/robertoetcheverryr/olivetin-levers/actions/workflows/ci.yml?query=branch%3Amaster)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
+
 Start and stop Docker Compose services on a GPU box from a web UI or an API call, without two services fighting
 over one GPU. `svcctl` (one bash script) does the work; [OliveTin](https://www.olivetin.app/) is the UI and API.
 
@@ -146,12 +149,18 @@ Secrets live only in `/etc/OliveTin/olivetin.env` (`root:svcapi` 640). OliveTin'
 
 ## Test
 
-`bash tests/check.sh` runs a short offline self-check with a fake docker and nvidia-smi.
+`bash tests/check.sh` is the offline self-check: a fake docker and nvidia-smi, no root, Docker or GPU needed.
+CI (badge above) runs on every push and pull request: `shellcheck`, `bash -n`, and a `visudo -cf` check of the
+sudoers file, the self-check in Debian 13 and Ubuntu 24.04 containers as root and as an unprivileged user, an
+end-to-end pass against real Docker Compose v2 (start, state, refresh, stop, both GPU declaration shapes parsed
+from real `compose config` output), and a gate that pairs each of the four installed files' current sha256 with
+the name it is pinned under in the commands above (the OliveTin package sha256 is pinned in the README but only
+its release URL is checked to exist). All actions and images CI uses are pinned to commit SHAs and digests.
 
 ## Known unverified
 
-Written and tested offline only. Not yet checked live: the real layout of `docker compose config --format json` and
-`ps --format json` (the parser accepts the variants marked `shortcut` in `svcctl`); the OliveTin items listed at the top of
-`config.yaml`; `install.sh` end to end. The one-GPU exception is not covered by the self-check.
+Not covered by CI: the real `nvidia-smi` and the NVIDIA container runtime (the self-check fakes them and the
+end-to-end job never starts a GPU container); `install.sh` end to end (needs systemd, which GitHub runners do
+not provide); the live OliveTin items listed at the top of `config.yaml`.
 
 MIT licensed.

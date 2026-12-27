@@ -1,0 +1,98 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# All actions and images are pinned to immutable commit SHAs / digests; bump by commit, review the diff.
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    container:
+      image: koalaman/shellcheck-alpine@sha256:267bcb337f0fc1ff95b8670ee44fe9bfcb0306a922fadbdf5d54df094a0060ac # stable; alpine variant: the plain image is shellless and cannot host Actions steps
+      options: --entrypoint sh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: shellcheck svcctl install.sh tests/check.sh
+
+  self-check:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        image:
+          - debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 # trixie-slim
+          - ubuntu@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09 # 24.04
+    container:
+      image: ${{ matrix.image }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: apt-get update -qq && apt-get install -y -qq python3
+      - name: create the svcapi group the root-run refresh chowns to (same as install.sh)
+        run: getent group svcapi || groupadd svcapi
+      - name: self-check as root
+        run: bash tests/check.sh
+      - name: self-check unprivileged
+        run: |
+          set -eu
+          useradd -m tester
+          chown -R tester .
+          su tester -c "bash tests/check.sh"
+
+  e2e-compose:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: bash syntax gate
+        run: bash -n svcctl install.sh tests/check.sh
+      - name: sudoers syntax check
+        run: sudo visudo -cf sudoers/svcapi
+      - name: end-to-end against real Docker Compose v2
+        run: |
+          set -euo pipefail
+          getent group svcapi || sudo groupadd svcapi   # the refresh step chowns to this group as root (same as install.sh)
+          BB=busybox@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
+          G=GPU-00000000-0000-0000-0000-000000000000   # fake UUID: never starts, only the parse paths run
+          T="$(mktemp -d)"
+          mkdir -p "$T/ent"
+          for d in nogpu shrd gpu-pin gpu-env; do mkdir -p "$T/ai/$d" && touch "$T/ai/$d/docker-compose.yml"; done
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n' "$BB" >"$T/ai/nogpu/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.shared: "true"}\n' "$BB" >"$T/ai/shrd/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, capabilities: [gpu], device_ids: ["%s"]}]}}}\n' "$BB" "$G" >"$T/ai/gpu-pin/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-env/docker-compose.yml"
+          export SVCCTL_ROOT="$T/ai" SVCCTL_ENTITIES="$T/ent/services.json" SVCCTL_LOCK="$T/lock"
+          out="$(./svcctl list)"; echo "$out"
+          # the two GPU declaration shapes must each resolve to the pinned UUID through real compose config output
+          [ "$(grep -c "gpu=$G" <<<"$out")" -eq 2 ] || { echo "GPU parse failed"; exit 1; }
+          ./svcctl up nogpu
+          ./svcctl up shrd
+          ./svcctl status nogpu | grep -q running
+          ./svcctl refresh
+          grep -q '"name":"nogpu","state":"running"' "$T/ent/services.json"
+          ./svcctl down nogpu
+          ./svcctl down shrd
+          ./svcctl status nogpu | grep -q stopped
+
+  readme-pins:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: every sha256 pinned in README matches the tree
+        run: |
+          set -euo pipefail
+          for f in svcctl sudoers/svcapi olivetin/config.yaml systemd/OliveTin.service.d/override.conf; do
+            h="$(sha256sum "$f" | cut -d' ' -f1)"
+            grep -q "$h  ${f##*/}" README.md || { echo "::error::README does not pin $f to its installed name ($h)"; exit 1; }
+          done
+          curl -fsIL -o /dev/null "https://github.com/OliveTin/OliveTin/releases/download/3000.24.1/OliveTin_linux_amd64.deb"
+      - name: Option B raw URLs exist at this tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          for f in svcctl sudoers/svcapi olivetin/config.yaml systemd/OliveTin.service.d/override.conf; do
+            curl -fsIL -o /dev/null "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${GITHUB_REF_NAME}/${f}"
+          done

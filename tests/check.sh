@@ -52,6 +52,14 @@ t no "extra argument" ./svcctl down e1 e2
 log_lacks "bad names reached docker compose up/stop" " up"
 log_lacks "bad names reached docker compose stop" " stop"
 
+# this folder exists with a parseable compose: only the name pattern can reject it (the cases above are rejected by the missing folder)
+mkdir -p "$T/ai/inv@lid"; touch "$T/ai/inv@lid/docker-compose.yml"
+echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/inv@lid/config.json"
+echo '[{"State":"exited"}]' >"$T/ai/inv@lid/ps.json"
+t no "up rejects an existing folder whose name breaks the pattern" ./svcctl up inv@lid
+out_has "rejection points at the service list" "known service name"
+log_lacks "invalid folder name never reached docker" "inv@lid compose up"
+
 t no "exclusive refused while e1 runs on the same GPU" ./svcctl up e2
 out_has "refusal names the blocker" e1
 log_lacks "refused up never ran" "e2 compose up"
@@ -76,5 +84,12 @@ log_lacks "invalid up never ran" "bad compose up"
 t ok "down" ./svcctl down e1
 log_has "down used stop" "e1 compose stop"
 log_lacks "down never used compose down" "compose down"
+
+# single-GPU host: an unpinned GPU request resolves to the only GPU instead of being refused
+echo "$U0" >"$T/gpus"              # nvidia-smi is re-read by each svcctl call: the host now has exactly one GPU
+svc g1 count
+t ok "single-GPU exception admits an unpinned request" ./svcctl up g1
+t ok "single-GPU exception state readable" ./svcctl status g1
+out_has "exception resolves to the sole GPU" "gpu=$U0"
 
 if [[ $bad -eq 0 ]]; then echo "svcctl self-check: ok"; else echo "svcctl self-check: FAILED"; exit 1; fi
