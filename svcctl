@@ -12,6 +12,7 @@ if [[ -r "$SVCCTL_CONF" ]]; then
   SVCCTL_ROOT="${_conf_saved_root:-$SVCCTL_ROOT}"                 # caller env wins over conf (test knob beats prod knob)
 fi
 ROOT="${SVCCTL_ROOT:-/srv/ai}"                                      # default; set SVCCTL_ROOT in $SVCCTL_CONF to relocate
+ROOT_FORM="$ROOT"                                                   # the form the operator wrote: containers started through that form carry it in their working_dir label
 ROOT="$(realpath -m "$ROOT" 2>/dev/null || printf '%s' "$ROOT")"    # absolute: compose labels absolute working_dir; a relative root would never match them
 ENTITIES="${SVCCTL_ENTITIES:-/etc/OliveTin/entities/services.json}"  # conf can relocate too
 LOCK="${SVCCTL_LOCK:-/run/lock/svcctl.lock}"                        # same; up/down never run without root outside sudo
@@ -24,7 +25,8 @@ usage() { echo "usage: svcctl list | status [name] | up <name> | down <name> | r
 read -r -d '' PY_CFG <<'PY' || true
 import json, re, sys
 host = [g for g in sys.argv[1].split(",") if g]
-UUID = re.compile(r"^GPU-[0-9A-Fa-f-]+$")
+UUID = re.compile(r"^GPU-[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$")  # full canonical UUID only: junk tokens fall to hard, the safe direction
+def norm(v): return str(v).strip().upper()  # canonical form: case or padding must never split one GPU into two lock keys
 
 def as_map(v):  # shortcut: Compose may render labels/environment as a map or a KEY=VALUE list; unverified, accept both
     if isinstance(v, list):
@@ -44,8 +46,8 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
             continue  # a device entry without ids and without the gpu capability is not a GPU request
         if d.get("device_ids"):
             for i in d["device_ids"]:
-                if UUID.match(str(i)):
-                    ids.add(i)
+                if UUID.match(norm(i)):
+                    ids.add(norm(i))
                 else:
                     hard = True  # non-UUID id (index, device name): selection happens outside our view
         else:
@@ -57,8 +59,8 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
             continue
         if not s:
             continue
-        if UUID.match(t.strip()):
-            ids.add(t.strip())
+        if UUID.match(norm(t)):
+            ids.add(norm(t))
         else:
             hard = True  # "all", an index or device name: selection happens outside our view
     if str(svc.get("runtime") or "").lower() == "nvidia":
@@ -67,27 +69,26 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
         if isinstance(g, dict):
             if g.get("device_ids"):
                 for i in g["device_ids"]:
-                    if UUID.match(str(i)):
-                        ids.add(i)
+                    if UUID.match(norm(i)):
+                        ids.add(norm(i))
                     else:
                         hard = True
             else:
                 hard = True  # `gpus: all` renders as [{"count": -1}] (live-verified compose output); compose ACCEPTS this alongside device_ids, so it outranks pins
         elif isinstance(g, str):
-            if UUID.match(g):
-                ids.add(g)
+            if UUID.match(norm(g)):
+                ids.add(norm(g))
             else:
                 hard = True
     for dv in svc.get("devices") or []:
         s = str((dv.get("source") if isinstance(dv, dict) else dv) or "")
-        sl = s.lower()
-        if sl.startswith("nvidia.com/gpu="):  # service-level CDI devices count only under the exact nvidia CDI prefix
-            q = s.split("=", 1)[1]
+        if norm(s).startswith("NVIDIA.COM/GPU="):  # service-level CDI devices count only under the exact nvidia CDI prefix
+            q = norm(s.split("=", 1)[1])
             if UUID.match(q):
                 ids.add(q)
             else:
                 hard = True  # nvidia.com/gpu=all or a named CDI device: not a UUID pin
-        elif "/dev/nvidia" in sl or (isinstance(dv, dict) and "/dev/nvidia" in str(dv.get("target") or "").lower()):
+        elif "/dev/nvidia" in s.lower() or (isinstance(dv, dict) and "/dev/nvidia" in str(dv.get("target") or "").lower()):
             hard = True  # classic host-device passthrough (/dev/nvidia0 etc.): real GPU access the pin system cannot name
     if hard or (runtime_n and not ids and not no_gpu):  # hard grants count even when other fields pin UUIDs
         if len(host) == 1:  # the single-GPU exception
@@ -196,28 +197,33 @@ cmd_up() {
   # fail closed on GPU holders we cannot read: broken compose, flagged service, or excluded after start.
   # Containers are asked directly (project label), so an unreadable compose file cannot hide a running holder.
   if [[ -n "${GPUS[$x]}" ]]; then
-    local q dirp rp errf
+    local q dirp rp errf msg
+    local -a lab
     errf="$(mktemp)"   # docker's stderr goes here, never into q: a warning line must not read as a container ID
     for y in "$ROOT"/*/; do
       y="${y%/}"; y="${y##*/}"
-      valid "$y" || continue
       [[ "$y" != "$x" ]] || continue
-      dirp="$ROOT/$y"
       # Sweep targets folders the service model cannot vouch for: outside NAMES (unreadable to the caller,
-      # excluded after start, no compose) or flagged BROKEN/NOTE. Clean readable folders stay on the overlap
-      # check: querying folders whose PARSED gpu set is empty would falsely block legitimate running
-      # no-GPU services (n2 in the suite) — parser gaps are fixed in the parser, not papered over here.
+      # excluded after start, no compose, or an out-of-pattern name) or flagged BROKEN/NOTE. Out-of-pattern
+      # names ARE swept: the working_dir label, not the folder name, is the source of truth, and a folder
+      # svcctl refuses to manage can still hold VRAM. Clean readable folders stay on the overlap check:
+      # querying folders whose PARSED gpu set is empty would falsely block legitimate running no-GPU
+      # services (n2 in the suite) — parser gaps are fixed in the parser, not papered over here.
       case " ${NAMES[*]-} " in
         *" $y "*) [[ -n "${BROKEN[$y]:-}${NOTE[$y]}" ]] || continue ;;   # readable ones went through the overlap check
       esac
       # com.docker.compose.project.working_dir is the folder compose ran in: immune to `name:`/-p overrides.
-      # The daemon may have seen the symlinked or resolved path form, so match either (same-key filters OR).
+      # The daemon labels the path form it was given, so match every form: the root the operator wrote, the
+      # canonical root, and the folder's own realpath (same-key filters OR).
       # paused/restarting count too: they hold or immediately reclaim VRAM (state() counts restarting as running).
+      dirp="$ROOT/$y"
       rp="$(realpath "$dirp" 2>/dev/null || printf '%s' "$dirp")"
-      if ! q="$(docker ps -q --filter status=running --filter status=restarting --filter status=paused \
-                  --filter "label=com.docker.compose.project.working_dir=$dirp" \
-                  --filter "label=com.docker.compose.project.working_dir=$rp" 2>"$errf")"; then
-        die "refusing to start $x: cannot query docker for $y: $(head -n1 "$errf")"
+      lab=(--filter "label=com.docker.compose.project.working_dir=$dirp")
+      [[ "$rp" == "$dirp" ]] || lab+=(--filter "label=com.docker.compose.project.working_dir=$rp")
+      [[ "$ROOT_FORM" == "$ROOT" || "$ROOT_FORM" != /* ]] || lab+=(--filter "label=com.docker.compose.project.working_dir=$ROOT_FORM/$y")   # the daemon only ever labels absolute paths
+      if ! q="$(docker ps -q --filter status=running --filter status=restarting --filter status=paused "${lab[@]}" 2>"$errf")"; then
+        msg="$(head -n1 "$errf")"; rm -f "$errf"
+        die "refusing to start $x: cannot query docker for $y: ${msg:-docker exited with no message}"
       fi
       [[ -z "$q" ]] || blockers+=" $y(unverifiable)"
     done
@@ -233,8 +239,9 @@ cmd_down() { one "$@"; (cd "$ROOT/$1" && docker compose stop); }
 # Atomic: write a temp file next to the target, then rename over it. Invalid services stay out.
 cmd_refresh() {
   local tmp n
+  [[ -d "$ENTITIES" ]] && die "entities path $ENTITIES is a directory (mv would move into it and report success)"
   discover
-  tmp="$(mktemp "$(dirname "$ENTITIES")/.services.XXXXXX")"
+  tmp="$(mktemp "$(dirname "$ENTITIES")/.services.XXXXXX" 2>/dev/null)" || die "cannot create a temp file next to $ENTITIES"
   trap 'rm -f "$tmp"' EXIT     # any mid-loop die must not leave the temp beside the entities file
   for n in "${NAMES[@]}"; do
     [[ -z "${NOTE[$n]}" ]] || continue

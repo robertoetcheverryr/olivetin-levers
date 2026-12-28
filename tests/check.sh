@@ -11,18 +11,21 @@ printf '#!/bin/sh\ncat "%s/gpus"\n' "$T" >"$T/bin/nvidia-smi"
 cat >"$T/bin/docker" <<'EOF'
 #!/bin/sh
 echo "$(basename "$PWD") $*" >>"$T/log"
-if [ "$1" = ps ]; then   # svcctl's container sweep; the fake refuses to agree with anything but the full production filter set
+if [ "$1" = ps ]; then   # svcctl's container sweep; the fake speaks like a real daemon: requested statuses x the container's state decide the hit, labels must be absolute
   if [ -n "${SVCCTL_FAKE_PS_FAIL:-}" ]; then echo "fake: cannot connect to the daemon" >&2; exit 1; fi
-  d=""; st=0; lab=0; shift
+  if [ -n "${SVCCTL_FAKE_PS_WARN:-}" ]; then echo "fake: warning: harmless daemon nag" >&2; exit 0; fi
+  d=""; req=""; lab=0; shift
   for a in "$@"; do
     case "$a" in
-      status=running|status=restarting|status=paused) st=$((st+1)) ;;
-      label=com.docker.compose.project.working_dir=*) lab=$((lab+1)); d="${a#label=com.docker.compose.project.working_dir=}" ;;
+      status=*) req="$req ${a#status=}" ;;
+      label=com.docker.compose.project.working_dir=*) lab=$((lab+1)); v="${a#label=com.docker.compose.project.working_dir=}"; case "$v" in /*) ;; *) echo "fake: working_dir label not absolute: $v" >&2; exit 9 ;; esac; d="$v" ;;
       label=*) echo "fake: unexpected label filter: $a" >&2; exit 9 ;;
     esac
   done
-  { [ "$st" -ge 3 ] && [ "$lab" -ge 1 ]; } || { echo "fake: sweep sent st=$st status / lab=$lab label filters" >&2; exit 9; }
-  grep -qE '"State":"(running|restarting|paused)"' "$d/ps.json" 2>/dev/null && echo deadbeef
+  [ "$lab" -ge 1 ] || { echo "fake: sweep sent no working_dir label filter" >&2; exit 9; }
+  for want in running restarting paused; do case " $req " in *" $want "*) ;; *) echo "fake: sweep is missing the $want status filter" >&2; exit 9 ;; esac; done
+  state=$(sed -n 's/.*"State":"\([^"]*\)".*/\1/p' "$d/ps.json" 2>/dev/null | head -n1)
+  [ -n "$state" ] && { case " $req " in *" $state "*) echo deadbeef ;; esac; }
   exit 0
 fi
 case "$2" in
@@ -121,7 +124,7 @@ t no "refresh dies on an unreadable service state" ./svcctl refresh
 [[ -z "$(find "$T/ent" -name '.services.*' -print -quit)" ]] || { bad=1; echo "FAIL: refresh leaked a temp file after a mid-loop failure"; }
 rm -rf "$T/ai/z1"
 
-# a docker query failure must refuse even with NO other blocker: brk/bad are the only sweep targets here
+# a docker query failure must refuse even with NO other blocker: every other sweep target (bad/hidden/inv@lid) holds no container
 t no "docker query failure refuses without any other blocker" env SVCCTL_FAKE_PS_FAIL=1 ./svcctl up e2
 out_has "query failure refuses naming docker as the cause" "cannot query docker for"
 log_lacks "query failure never reached compose up" "e2 compose up"
@@ -143,6 +146,7 @@ shape void-shape '{"services":{"app":{"environment":{"NVIDIA_VISIBLE_DEVICES":"v
 shape pin-run '{"services":{"app":{"runtime":"nvidia","environment":{"NVIDIA_VISIBLE_DEVICES":"'"$U0"'"}}}}'
 shape pin-gpus '{"services":{"app":{"gpus":[{"device_ids":["'"$U0"'"]}]}}}'
 shape pin-cdi '{"services":{"app":{"devices":[{"source":"nvidia.com/gpu='"$U0"'","target":"/dev/x","permissions":"rwm"}]}}}'
+shape pin-cdi-case '{"services":{"app":{"devices":[{"source":" NVIDIA.COM/GPU= gpu-00000000-0000-0000-0000-000000000000 ","target":"/dev/x","permissions":"rwm"}]}}}'
 shape run-void '{"services":{"app":{"runtime":"nvidia","environment":{"NVIDIA_VISIBLE_DEVICES":"void"}}}}'
 t ok "list sees all GPU request shapes" ./svcctl list
 grep -qE '^leg-shape .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: gpus:all shape not flagged"; }
@@ -152,6 +156,7 @@ grep -qE '^void-shape .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: NVIDIA_VISIBLE_
 grep -qE "^pin-run .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: runtime:nvidia + NVIDIA_VISIBLE_DEVICES uuid not read as pinned"; }
 grep -qE "^pin-gpus .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: gpus dict with device_ids not read as pinned"; }
 grep -qE "^pin-cdi .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: CDI device with uuid not read as pinned"; }
+grep -qE "^pin-cdi-case .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: CDI source with padding/wrong case not normalized to the host UUID"; }
 grep -qE '^run-void .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: runtime:nvidia + void treated as a GPU request"; }
 # hard grants outrank pins and void: compose ACCEPTS these mixes (live-verified on compose v5.6.0)
 shape mix-hard '{"services":{"app":{"gpus":[{"count":-1}],"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","capabilities":["gpu"],"device_ids":["'"$U0"'"]}]}}}}}}'
@@ -195,11 +200,23 @@ svc f1 "$U0" running
 mv "$T/ai/f1/config.json" "$T/ai/f1/config.json.bak"
 t no "up refused while an unreadable running GPU holder exists" ./svcctl up e2
 out_has "refusal names the unverifiable holder" "f1(unverifiable)"
+echo '[{"State":"paused"}]' >"$T/ai/f1/ps.json"   # a paused container holds VRAM: dropping its status filter must bite here
+t no "a paused holder in the broken folder blocks too" ./svcctl up e2
+out_has "paused refusal names the unverifiable holder" "f1(unverifiable)"
+echo '[{"State":"running"}]' >"$T/ai/f1/ps.json"
 log_lacks "refused holder-check never ran compose up" "e2 compose up"
 mv "$T/ai/f1/config.json.bak" "$T/ai/f1/config.json"
 t no "readable running holder still blocks the same GPU" ./svcctl up e2
 rm -rf "$T/ai/f1"
 t ok "start proceeds once the holder is gone" ./svcctl up e2
+
+# sweep honesty under the daemon's rough edges: stderr warning, relative root, operator's path form (symlinked root)
+# target s2 (shared, already running): starts clean and the sweep is guaranteed active (GPUS non-empty)
+t ok "docker stderr warning with no container IDs is not a holder" env SVCCTL_FAKE_PS_WARN=1 ./svcctl up s2
+t ok "relative SVCCTL_ROOT still matches absolute working_dir labels" env SVCCTL_ROOT="$(realpath --relative-to="$PWD" "$T/ai")" ./svcctl up s2
+ln -s "$T/ai" "$T/lai"
+t ok "symlinked SVCCTL_ROOT sweeps every path form" env SVCCTL_ROOT="$T/lai" ./svcctl up s2
+log_has "sweep emitted the operator-form root path" "working_dir=$T/lai/"
 
 # selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
 mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"
