@@ -50,15 +50,30 @@ if [[ "$regen_secrets" != true && -f /etc/OliveTin/olivetin.env ]]; then
 fi
 if [[ "$env_ok" != true ]]; then
   command -v argon2 >/dev/null || apt-get install -y argon2
-  read -r -s -p "Operator password: " pw; echo
+  # No confirmation used to exist: a mistyped single blind read was unrecoverable confusion (0.1.2 install reports).
+  while :; do
+    read -r -s -p "Operator password: " pw; echo
+    read -r -s -p "Repeat it:         " pw2; echo
+    [[ -n "$pw" && "$pw" == "$pw2" ]] && break
+    echo "passwords differ or empty; try again" >&2
+  done
+  unset pw2
   hash="$(printf %s "$pw" | argon2 "$(openssl rand -base64 16)" -id -t 4 -m 16 -p 6 -l 32 -e)"
-  # umask inside the subshell, so the secrets are never world-readable; single quotes because the hash contains $
-  ( umask 077; printf "OLIVETIN_HERMES_KEY=%s\nOLIVETIN_OPERATOR_KEY=%s\nOLIVETIN_OPERATOR_PASSWORD_HASH='%s'\n" \
+  # systemd EnvironmentFile keeps single quotes LITERAL and never expands $: values must be written UNQUOTED.
+  # 0.1.2 shipped them quoted - the hash reached OliveTin wrapped in quotes and operator login never worked.
+  ( umask 077; printf "OLIVETIN_HERMES_KEY=%s\nOLIVETIN_OPERATOR_KEY=%s\nOLIVETIN_OPERATOR_PASSWORD_HASH=%s\n" \
       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$hash" >/etc/OliveTin/olivetin.env )
   chown root:svcapi /etc/OliveTin/olivetin.env; chmod 640 /etc/OliveTin/olivetin.env
+  # Self-check: whatever the future writes here, a quote character in the file means a literal-quote login bug.
+  grep -q "'" /etc/OliveTin/olivetin.env && { rm -f /etc/OliveTin/olivetin.env; echo "FATAL: secrets write produced a quoted value" >&2; exit 1; }
   unset pw hash
 fi
 
+# Never trust that the config on disk is ours after "keeping existing" (F8): a stale/demo config there
+# yields a service with no authLocalUsers, where NO password can ever log in.
+grep -q authLocalUsers /etc/OliveTin/config.yaml || { echo "FATAL: /etc/OliveTin/config.yaml is not this project's config (no authLocalUsers block)." >&2; echo "       If it is old or a demo config: sudo ./install.sh --regen-config   (review first if you edited it yourself)" >&2; exit 1; }
 systemctl daemon-reload
 systemctl enable OliveTin
 systemctl restart OliveTin
+sleep 2
+systemctl is-active --quiet OliveTin || { echo "FATAL: OliveTin is not active after restart; recent log:" >&2; journalctl -u OliveTin --no-pager -n 12 2>/dev/null | sed 's/^/  /' >&2; exit 1; }

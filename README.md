@@ -56,7 +56,7 @@ One documented limit: the exclusivity check reads compose *files*, so a running 
 
 ## Commands
 
-`svcctl list` (bare `status` is the same), `status <name>`, `up <name>`, `down <name>`, `refresh`.
+`svcctl list` (bare `status` is the same), `status <name>`, `up <name>`, `down <name>`, `refresh`. `list --json` prints one JSON array (schema: `name`, `state`, `shared`, `gpu`, `valid`, `error`) for scripts and agents; plain `list` stays the human view.
 Name commands take exactly one name matching `^[A-Za-z0-9][A-Za-z0-9-]*$` that is a discovered, non-excluded folder; anything else is rejected.
 A folder whose compose file `docker compose config` cannot read (broken YAML, and docker's own error is shown) is listed `INVALID`
 with its error and refused by `up`; every other folder keeps working.
@@ -71,8 +71,8 @@ the state shown in OliveTin is as of the last refresh.
 ### Option A: clone and run
 
 ```bash
-git clone --branch v0.1.2 https://github.com/robertoetcheverryr/olivetin-levers.git
-cd olivetin-levers && printf '%s\n' "9d86e790322ba70a9d48fba53692ef08073db091bd8873986ff979dde6387e67  svcctl" "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  sudoers/svcapi" "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
+git clone --branch v0.1.3 https://github.com/robertoetcheverryr/olivetin-levers.git
+cd olivetin-levers && printf '%s\n' "16844336ae77ca4048d8c2fe128cc420bc8082b37278c7f7aed53f037136c073  svcctl" "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  sudoers/svcapi" "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
 ```
 
 Read `install.sh` first (about 40 lines). It asks for the operator password (not echoed) and generates the API keys on the host.
@@ -98,25 +98,25 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 3. svcctl:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.2/svcctl && echo "9d86e790322ba70a9d48fba53692ef08073db091bd8873986ff979dde6387e67  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/svcctl && echo "16844336ae77ca4048d8c2fe128cc420bc8082b37278c7f7aed53f037136c073  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
 ```
 
 4. sudoers (syntax-checked first):
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.2/sudoers/svcapi && echo "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/sudoers/svcapi && echo "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
 ```
 
 5. OliveTin config:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.2/olivetin/config.yaml && echo "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/olivetin/config.yaml && echo "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
 ```
 
 6. systemd drop-in (runs OliveTin as `svcapi`), the entities directory, and the service-root config (edit `/etc/svcctl.conf` to relocate):
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.2/systemd/OliveTin.service.d/override.conf && echo "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  override.conf" | sha256sum -c - && sudo install -D -o root -g root -m 644 override.conf /etc/systemd/system/OliveTin.service.d/override.conf )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/systemd/OliveTin.service.d/override.conf && echo "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  override.conf" | sha256sum -c - && sudo install -D -o root -g root -m 644 override.conf /etc/systemd/system/OliveTin.service.d/override.conf )
 sudo install -d -o root -g svcapi -m 750 /etc/OliveTin/entities
 sudo test -f /etc/svcctl.conf || echo 'SVCCTL_ROOT=/srv/ai' | sudo tee /etc/svcctl.conf
 sudo mkdir -p "$(sudo sh -c '. /etc/svcctl.conf; printf %s "${SVCCTL_ROOT:-/srv/ai}"')"
@@ -131,7 +131,7 @@ sudo -v
 The interactive part, alone in its own subshell (writes both API keys and the argon2id hash of the password; prints nothing):
 
 ```bash
-( read -r -s -p "Operator password: " p; echo; h="$(printf %s "$p" | argon2 "$(openssl rand -base64 16)" -id -t 4 -m 16 -p 6 -l 32 -e)"; printf "OLIVETIN_HERMES_KEY=%s\nOLIVETIN_OPERATOR_KEY=%s\nOLIVETIN_OPERATOR_PASSWORD_HASH='%s'\n" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$h" | sudo sh -c 'umask 077; cat > /etc/OliveTin/olivetin.env' )
+( read -r -s -p "Operator password: " p; echo; read -r -s -p "Repeat it:         " p2; echo; [ -n "$p" ] && [ "$p" = "$p2" ] || { echo "passwords differ or empty" >&2; exit 1; }; h="$(printf %s "$p" | argon2 "$(openssl rand -base64 16)" -id -t 4 -m 16 -p 6 -l 32 -e)"; printf "OLIVETIN_HERMES_KEY=%s\nOLIVETIN_OPERATOR_KEY=%s\nOLIVETIN_OPERATOR_PASSWORD_HASH=%s\n" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$h" | sudo sh -c 'umask 077; cat > /etc/OliveTin/olivetin.env' )
 sudo chown root:svcapi /etc/OliveTin/olivetin.env && sudo chmod 640 /etc/OliveTin/olivetin.env
 ```
 
@@ -155,8 +155,7 @@ curl -sS -X POST "http://HOST:1337/api/StartActionAndWait" \
   -d '{"actionId":"svc_up","arguments":[{"name":"service","value":"my-llm"}]}'
 ```
 
-Action ids: `list`, `svc_status`, `svc_up`, `svc_down` (the last three take `service`), plus `svc_refresh`. The reply has
-`logEntry.output` and `logEntry.exitCode`. An agent skill is in [skills/hermes/SKILL.md](skills/hermes/SKILL.md).
+Action ids: `list`, `svc_status`, `svc_up`, `svc_down` (the last three take `service`), plus `svc_refresh`. Success is `logEntry.exitCode == 0` (verified live against 3000.24.1: Bearer key runs as `hermes`; a missing key gets `permission_denied`). The `hermes` key value lives in `/etc/OliveTin/olivetin.env` (`root:svcapi` 640). For a machine-readable inventory without OliveTin, `sudo svcctl list --json` over SSH is one call. An agent skill is in [skills/hermes/SKILL.md](skills/hermes/SKILL.md).
 
 ## Security notes
 

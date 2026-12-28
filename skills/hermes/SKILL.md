@@ -14,6 +14,7 @@ Read `logEntry.output` and `logEntry.exitCode`. Non-zero means failed or refused
 | `svc_status` | `service` | one service |
 | `svc_up` | `service` | start it; refused (naming the blocker) if a running service holds the same GPU |
 | `svc_down` | `service` | stop it (`docker compose stop`) |
+| `svc_refresh` | none | rescan folders and rewrite the entity dropdowns |
 
 Nothing is stopped for you. If `svc_up` is refused, tell the user, and call `svc_down` on the blocker only if they agree. Use `list` first.
 

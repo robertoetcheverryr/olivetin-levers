@@ -116,6 +116,21 @@ grep -q '"name":"e1","state":"running","gpu":"'"$U0"'","shared":false' "$T/ent/s
 grep -q '"name":"bad"\|"name":"hidden"\|"name":"brk"' "$T/ent/services.json" && { bad=1; echo "FAIL: invalid, excluded or broken service in entities"; }
 t ok "list shows the invalid service" ./svcctl list; out_has "invalid is flagged" "INVALID"
 t no "up refuses a GPU request without a UUID on a multi-GPU host" ./svcctl up bad
+# list --json: the schema agents parse - keys/types must never drift silently
+t ok "list --json runs" ./svcctl list --json
+python3 -I - "$T/out" <<'PY' || { bad=1; echo "FAIL: list --json schema drifted"; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+names = [e["name"] for e in d]
+assert "e1" in names and "bad" in names and "n1" in names and "hidden" not in names
+assert names == sorted(names) and len(names) == len(set(names))
+assert all(sorted(e) == ["error", "gpu", "name", "shared", "state", "valid"] for e in d)
+e1 = [e for e in d if e["name"] == "e1"][0]
+assert e1["state"] == "running" and e1["gpu"].startswith("GPU-") and e1["valid"] is True and e1["error"] is None and e1["shared"] is False
+bd = [e for e in d if e["name"] == "bad"][0]
+assert bd["valid"] is False and bd["error"] and bd["gpu"] is None
+assert [e for e in d if e["name"] == "n1"][0]["gpu"] is None
+PY
 out_has "message says to pin device_ids" device_ids
 log_lacks "invalid up never ran" "bad compose up"
 

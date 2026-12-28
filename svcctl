@@ -157,6 +157,13 @@ for dev in hc.get("Devices") or []:
 print(str(hard).lower() + "|" + ",".join(sorted(ids)))
 PY
 
+PY_LIST='import sys, json
+out = []
+for line in sys.stdin:
+    n, st, sh, gpu, bad, note = line.rstrip("\n").split(chr(31))
+    out.append({"name": n, "state": st, "shared": sh == "true", "gpu": gpu or None, "valid": bad != "1", "error": note or None})
+print(json.dumps(out))'
+
 HOST_GPUS="$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | tr -d ' ' | paste -sd, - || true)"
 declare -A SHARED GPUS NOTE BROKEN
 NAMES=()
@@ -221,7 +228,27 @@ overlap() {  # do two comma separated UUID lists share an entry?
   return 1
 }
 
-cmd_list() { local n; discover; for n in "${NAMES[@]}"; do line "$n"; done; }
+cmd_list() {
+  local n
+  discover
+  if [[ "${JSON:-}" != 1 ]]; then
+    for n in "${NAMES[@]}"; do line "$n"; done
+    return
+  fi
+  # --json: schema-stable machine output. Records are US(0x1f)-separated so error
+  # notes (arbitrary compose text) cannot break the field split; python emits JSON.
+  local recs=()
+  for n in "${NAMES[@]}"; do
+    if [[ "${BROKEN[$n]:-}" == true ]]; then
+      recs+=("$n"$'\x1f'"-"$'\x1f'"false"$'\x1f'""$'\x1f'"1"$'\x1f'"${NOTE[$n]:-}")
+    else
+      state "$n"
+      recs+=("$n"$'\x1f'"$ST"$'\x1f'"${SHARED[$n]}"$'\x1f'"${GPUS[$n]:-}"$'\x1f'"${NOTE[$n]:+1}"$'\x1f'"${NOTE[$n]:-}")
+    fi
+  done
+  [[ ${#recs[@]} -eq 0 ]] && { echo "[]"; return; }
+  printf '%s\n' "${recs[@]}" | python3 -I -c "$PY_LIST"
+}
 
 cmd_up() {
   local x="${1:-}" y blockers=""
@@ -306,7 +333,10 @@ cmd_refresh() {
 verb="${1:-}"; shift || usage
 [[ -d "$ROOT" ]] || die "service root '$ROOT' does not exist (check SVCCTL_ROOT in $SVCCTL_CONF)"
 case "$verb" in
-  list|refresh) [[ $# -eq 0 ]] || usage; "cmd_$verb" ;;
+  list)  if [[ $# -eq 0 ]]; then cmd_list
+         elif [[ $# -eq 1 && "$1" == --json ]]; then JSON=1 cmd_list
+         else usage; fi ;;
+  refresh) [[ $# -eq 0 ]] || usage; cmd_refresh ;;
   status)       if [[ $# -eq 0 ]]; then cmd_list; else one "$@"; line "$1"; fi ;;
   up|down)      "cmd_$verb" "$@" ;;
   *)            usage ;;
