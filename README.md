@@ -16,7 +16,7 @@ from its official release, pinned by sha256.
 
 ## Labels (service level, in docker-compose.yml)
 
-- `svcctl.exclude: "true"`: the folder is ignored completely.
+- `svcctl.exclude: "true"`: never managed — not listed, never started or stopped, no entity. Its *containers* are still asked which GPUs they actually hold before a GPU start (a real GPU inside an excluded folder still blocks); a GPU-less container, like a reverse proxy, never blocks.
 - `svcctl.shared: "true"`: may run on the same GPU as other shared services.
 
 If any service of a compose file has the label, the whole folder does. See [examples/compose](examples/compose).
@@ -50,7 +50,9 @@ A UUID string sitting only in labels, unrelated environment variables, or non-nv
 both shared. Running means compose state `running` or `restarting`. Nothing is stopped for you. `down` is
 `docker compose stop`, never `down`. Starts take a single system lock (`/run/lock/svcctl.lock`) from the exclusivity check
 through `up -d`, so two simultaneous starts of one GPU can never both pass; `down` deliberately takes no lock so it is never
-blocked behind a long image pull. When the target requests GPUs, folders the service model cannot vouch for — unreadable ones, `INVALID`/flagged ones, folders excluded after start, and folders whose *name* svcctl would refuse to manage — are additionally asked for containers directly (`docker ps` filtered by Compose's `com.docker.compose.project.working_dir` label, so a `name:` override cannot hide a holder; every absolute path form of the service root is queried, so a symlinked or relative root does not blind the sweep; `running`, `restarting` and `paused` all count). If the query itself fails, `up` refuses rather than reading "no output" as "nothing running". Such a folder blocks as `<name>(unverifiable)` even if its compose claims no GPU: unreadable means unprovable.
+blocked behind a long image pull. When the target requests GPUs, folders the service model cannot vouch for — unreadable ones, `INVALID`/flagged ones, folders excluded after start, and folders whose *name* svcctl would refuse to manage — are additionally asked for containers directly (`docker ps` filtered by Compose's `com.docker.compose.project.working_dir` label, so a `name:` override cannot hide a holder; every absolute path form of the service root is queried, so a symlinked or relative root does not blind the sweep; `running`, `restarting` and `paused` all count), and each container is then inspected (`docker inspect`) for the GPUs it ACTUALLY holds: no GPU means no block even in an unreadable or oddly-named folder, while a real overlap blocks as `<name>(gpu-conflict)` and a container holding a grant no UUID names blocks as `<name>(unspecified-gpu)`. If a query itself fails, `up` refuses rather than reading "no output" as "nothing running"; a container whose GPU truth cannot be read blocks as `<name>(unverifiable)` — unprovable still fails closed.
+
+One documented limit: the exclusivity check reads compose *files*, so a running service whose GPU fields you have just removed from its file is believed. Run `svcctl down <name>` before editing a service's GPU settings.
 
 ## Commands
 
@@ -70,7 +72,7 @@ the state shown in OliveTin is as of the last refresh.
 
 ```bash
 git clone --branch v0.1.2 https://github.com/robertoetcheverryr/olivetin-levers.git
-cd olivetin-levers && printf '%s\n' "0d728d5967f4c9579e74f22c7122513a1ce28f42652f353cc836e84a2b4fe37b  svcctl" "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  sudoers/svcapi" "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
+cd olivetin-levers && printf '%s\n' "9d86e790322ba70a9d48fba53692ef08073db091bd8873986ff979dde6387e67  svcctl" "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  sudoers/svcapi" "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
 ```
 
 Read `install.sh` first (about 40 lines). It asks for the operator password (not echoed) and generates the API keys on the host.
@@ -96,7 +98,7 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 3. svcctl:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.2/svcctl && echo "0d728d5967f4c9579e74f22c7122513a1ce28f42652f353cc836e84a2b4fe37b  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.2/svcctl && echo "9d86e790322ba70a9d48fba53692ef08073db091bd8873986ff979dde6387e67  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
 ```
 
 4. sudoers (syntax-checked first):

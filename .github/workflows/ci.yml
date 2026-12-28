@@ -105,11 +105,11 @@ jobs:
           ./svcctl down shrd
           ./svcctl status nogpu | grep -q stopped
 
-          # the fail-closed sweep must find a REAL running container whose folder went unreadable after start
+          # a holder whose folder went unreadable after start: a NO-GPU real container no longer blocks — the daemon
+          # (docker inspect) proves what the container holds; unverifiable remains only when GPU truth is unobtainable
           ./svcctl up swd
           chmod 000 "$T/ai/swd"
-          if out2="$(./svcctl up gpu-pin 2>&1)"; then echo "sweep: up admitted a hidden running holder"; exit 1; fi
-          grep -q "swd(unverifiable)" <<<"$out2" || { echo "sweep missed the real running container:"; echo "$out2"; exit 1; }
+          if ! ./svcctl up gpu-env; then echo "sweep: refused although the daemon shows the hidden container holds no GPU"; exit 1; fi
           chmod 755 "$T/ai/swd"
           (cd "$T/ai/swd" && docker compose down -v)
 

@@ -115,6 +115,48 @@ if isinstance(items, dict):
 print("running" if any(i.get("State") in ("running", "restarting") for i in items) else "stopped")
 PY
 
+# stdin: docker inspect JSON for ONE container. stdout: hard|uuids  — what GPUs the container ACTUALLY holds,
+# from daemon state (works even when the folder's compose file is unreadable or its name is out of pattern).
+read -r -d '' PY_INSPECT <<'PY' || true
+import json, re, sys
+UUID = re.compile(r"^GPU-[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$")
+c = json.load(sys.stdin)
+if isinstance(c, list):
+    c = c[0] if c else {}
+hc = c.get("HostConfig") or {}
+ids, hard = set(), False
+for e in (hc.get("DeviceRequests") or []):
+    caps = [x for sub in (e.get("Capabilities") or []) for x in sub]
+    if not ("gpu" in caps or str(e.get("Driver") or "").lower() == "nvidia"):
+        continue
+    d = e.get("DeviceIDs") or []
+    if not d:
+        hard = True  # count:1/all: the runtime picks the GPU, we cannot name it
+    for i in d:
+        s = str(i).strip().upper()
+        if UUID.match(s):
+            ids.add(s)
+        else:
+            hard = True  # an index or device name: assignment beyond any UUID pin
+for kv in (c.get("Config") or {}).get("Env") or []:
+    k, _, v = str(kv).partition("=")
+    if k.upper() != "NVIDIA_VISIBLE_DEVICES":
+        continue
+    for t in str(v).split(","):
+        s = t.strip().lower()
+        if not s or s in ("void", "none"):
+            continue
+        u = s.upper()
+        if UUID.match(u):
+            ids.add(u)
+        else:
+            hard = True  # all/index: the runtime assigns outside our view
+for dev in hc.get("Devices") or []:
+    if "/dev/nvidia" in str(dev.get("Path") or "").lower():
+        hard = True  # classic passthrough: real GPU access we cannot name
+print(str(hard).lower() + "|" + ",".join(sorted(ids)))
+PY
+
 HOST_GPUS="$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | tr -d ' ' | paste -sd, - || true)"
 declare -A SHARED GPUS NOTE BROKEN
 NAMES=()
@@ -196,23 +238,20 @@ cmd_up() {
     state "$y"
     [[ "$ST" == running ]] && blockers+=" $y"
   done
-  # fail closed on GPU holders we cannot read: broken compose, flagged service, or excluded after start.
-  # Containers are asked directly (project label), so an unreadable compose file cannot hide a running holder.
+  # Every GPU holder the service model cannot vouch for (unreadable compose, broken/flagged, excluded,
+  # out-of-pattern name, no compose) is asked from the DAEMON, not the folder: containers by working_dir
+  # label, then `docker inspect` for the GPUs those containers ACTUALLY hold. A container with no GPU
+  # blocks nothing even in an unreadable folder; a container with a real overlap or an unnameable grant
+  # blocks. Only a failed inspect/parse stays unverifiable — and that still fails closed.
   if [[ -n "${GPUS[$x]}" ]]; then
-    local q dirp rp errf msg
+    local q dirp rp errf msg hres id
     local -a lab
     errf="$(mktemp)"   # docker's stderr goes here, never into q: a warning line must not read as a container ID
     for y in "$ROOT"/*/; do
       y="${y%/}"; y="${y##*/}"
       [[ "$y" != "$x" ]] || continue
-      # Sweep targets folders the service model cannot vouch for: outside NAMES (unreadable to the caller,
-      # excluded after start, no compose, or an out-of-pattern name) or flagged BROKEN/NOTE. Out-of-pattern
-      # names ARE swept: the working_dir label, not the folder name, is the source of truth, and a folder
-      # svcctl refuses to manage can still hold VRAM. Clean readable folders stay on the overlap check:
-      # querying folders whose PARSED gpu set is empty would falsely block legitimate running no-GPU
-      # services (n2 in the suite) — parser gaps are fixed in the parser, not papered over here.
       case " ${NAMES[*]-} " in
-        *" $y "*) [[ -n "${BROKEN[$y]:-}${NOTE[$y]}" ]] || continue ;;   # readable ones went through the overlap check
+        *" $y "*) [[ -n "${BROKEN[$y]:-}${NOTE[$y]}" ]] || continue ;;   # readable clean ones went through the overlap check
       esac
       # com.docker.compose.project.working_dir is the folder compose ran in: immune to `name:`/-p overrides.
       # The daemon labels the path form it was given, so match every form: the root the operator wrote, the
@@ -227,11 +266,19 @@ cmd_up() {
         msg="$(head -n1 "$errf")"; rm -f "$errf"
         die "refusing to start $x: cannot query docker for $y: ${msg:-docker exited with no message}"
       fi
-      [[ -z "$q" ]] || blockers+=" $y(unverifiable)"
+      for id in $q; do
+        if ! hres="$(docker inspect "$id" 2>/dev/null | python3 -I -c "$PY_INSPECT" 2>/dev/null)" || [[ -z "$hres" ]]; then
+          blockers+=" $y(unverifiable)"; break
+        elif [[ "${hres%%|*}" == true ]]; then
+          blockers+=" $y(unspecified-gpu)"; break   # container holds a GPU no UUID names
+        elif [[ -n "${hres#*|}" ]] && overlap "${hres#*|}" "${GPUS[$x]}"; then
+          blockers+=" $y(gpu-conflict)"; break
+        fi
+      done
     done
     rm -f "$errf"
   fi
-  [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (svcctl down <name> first)"
+  [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (svcctl down <name> if it is a listed service; otherwise stop the blocking containers directly)"
   (cd "$ROOT/$x" && docker compose up -d)
 }
 

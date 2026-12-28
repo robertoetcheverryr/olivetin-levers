@@ -25,8 +25,13 @@ if [ "$1" = ps ]; then   # svcctl's container sweep; the fake speaks like a real
   [ "$lab" -ge 1 ] || { echo "fake: sweep sent no working_dir label filter" >&2; exit 9; }
   for want in running restarting paused; do case " $req " in *" $want "*) ;; *) echo "fake: sweep is missing the $want status filter" >&2; exit 9 ;; esac; done
   state=$(sed -n 's/.*"State":"\([^"]*\)".*/\1/p' "$d/ps.json" 2>/dev/null | head -n1)
-  [ -n "$state" ] && { case " $req " in *" $state "*) echo deadbeef ;; esac; }
+  [ -n "$state" ] && { case " $req " in *" $state "*) printf '%s\n' "$(printf '%s' "$d" | tr / %)-deadbeef" ;; esac; }
   exit 0
+fi
+if [ "$1" = inspect ]; then   # container GPU truth: the id carries the folder path (percent-encoded by ps above)
+  p="${2%-deadbeef}"; f="$(printf '%s' "$p" | tr % /)"
+  [ -r "$f/inspect.json" ] || exit 1
+  cat "$f/inspect.json"; exit 0
 fi
 case "$2" in
   config) cat "$PWD/config.json" ;;
@@ -236,6 +241,23 @@ echo '[{"State":"running"}]' >"$T/ai/jnk@name/ps.json"
 t no "out-of-pattern folder holding a running GPU container blocks the start" ./svcctl up y1
 out_has "junk-name holder refusal names it" "jnk@name(unverifiable)"
 rm -rf "$T/ai/jnk@name"
+
+# a no-GPU container in an unmanaged folder must NOT block (open_webui report): the daemon says what containers hold;
+# only a real overlap or an unnameable grant blocks, and a container we cannot inspect stays unverifiable (the jnk case above)
+mkdir -p "$T/ai/open_webui" "$T/ai/proxyng" "$T/ai/proxygpu"
+touch "$T/ai/open_webui/docker-compose.yml" "$T/ai/proxyng/docker-compose.yml" "$T/ai/proxygpu/docker-compose.yml"
+echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/open_webui/config.json"
+echo '{"services":{"app":{"labels":{"svcctl.exclude":"true"}}}}' >"$T/ai/proxyng/config.json"
+cp "$T/ai/proxyng/config.json" "$T/ai/proxygpu/config.json"
+for h in open_webui proxyng proxygpu; do echo '[{"State":"running"}]' >"$T/ai/$h/ps.json"; echo '{"HostConfig":{"DeviceRequests":null,"Devices":[]},"Config":{"Env":["PATH=/usr/bin"]}}' >"$T/ai/$h/inspect.json"; done
+t ok "no-GPU containers in underscore-named and excluded folders do not block" ./svcctl up y2
+echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"DeviceIDs":null,"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"
+t no "excluded folder holding a count:all GPU container blocks" ./svcctl up y2
+out_has "count-grant refusal names the container GPU truth" "proxygpu(unspecified-gpu)"
+echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":["gpu-22222222-2222-2222-2222-222222222222"],"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"   # lowercase daemon data: normalization applies here too
+t no "excluded folder holding the same GPU blocks" ./svcctl up y2
+out_has "conflict refusal names the container GPU truth" "proxygpu(gpu-conflict)"
+rm -rf "$T/ai/open_webui" "$T/ai/proxyng" "$T/ai/proxygpu"
 
 # selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
 mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"
