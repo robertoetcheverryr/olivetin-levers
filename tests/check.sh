@@ -12,7 +12,7 @@ cat >"$T/bin/docker" <<'EOF'
 #!/bin/sh
 echo "$(basename "$PWD") $*" >>"$T/log"
 if [ "$1" = ps ]; then   # svcctl's container sweep; the fake speaks like a real daemon: requested statuses x the container's state decide the hit, labels must be absolute
-  if [ -n "${SVCCTL_FAKE_PS_FAIL:-}" ]; then echo "fake: cannot connect to the daemon" >&2; exit 1; fi
+  if [ -n "${SVCCTL_FAKE_PS_FAIL:-}" ]; then [ -n "${SVCCTL_FAKE_PS_FAIL_Q:-}" ] || echo "fake: cannot connect to the daemon" >&2; exit 1; fi
   if [ -n "${SVCCTL_FAKE_PS_WARN:-}" ]; then echo "fake: warning: harmless daemon nag" >&2; exit 0; fi
   d=""; req=""; lab=0; shift
   for a in "$@"; do
@@ -128,6 +128,9 @@ rm -rf "$T/ai/z1"
 t no "docker query failure refuses without any other blocker" env SVCCTL_FAKE_PS_FAIL=1 ./svcctl up e2
 out_has "query failure refuses naming docker as the cause" "cannot query docker for"
 log_lacks "query failure never reached compose up" "e2 compose up"
+t no "query failure with EMPTY stderr still refuses" env SVCCTL_FAKE_PS_FAIL=1 SVCCTL_FAKE_PS_FAIL_Q=1 ./svcctl up e2
+out_has "empty-stderr failure names its fallback cause" "docker exited with no message"
+t no "refresh refuses when the entities path is a directory" env SVCCTL_ENTITIES="$T/ent" ./svcctl refresh
 
 # single-GPU host: an unpinned GPU request resolves to the only GPU instead of being refused
 echo "$U0" >"$T/gpus"              # nvidia-smi is re-read by each svcctl call: the host now has exactly one GPU
@@ -135,6 +138,9 @@ svc g1 count
 t ok "single-GPU exception admits an unpinned request" ./svcctl up g1
 t ok "single-GPU exception state readable" ./svcctl status g1
 out_has "exception resolves to the sole GPU" "gpu=$U0"
+echo "gpu-00000000-0000-0000-0000-000000000000" >"$T/gpus"   # real nvidia-smi emits lowercase hex: host UUIDs must canonicalize like pins or the lock keys split
+t ok "lowercase host uuid readable" ./svcctl status g1
+out_has "lowercase host uuid forms the uppercase lock key" "gpu=$U0"
 
 # GPU request shapes outside deploy.resources (live-verified against real compose config output)
 printf '%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 > "$T/gpus"   # multi-GPU host: unpinned must INVALID, not resolve
@@ -147,6 +153,8 @@ shape pin-run '{"services":{"app":{"runtime":"nvidia","environment":{"NVIDIA_VIS
 shape pin-gpus '{"services":{"app":{"gpus":[{"device_ids":["'"$U0"'"]}]}}}'
 shape pin-cdi '{"services":{"app":{"devices":[{"source":"nvidia.com/gpu='"$U0"'","target":"/dev/x","permissions":"rwm"}]}}}'
 shape pin-cdi-case '{"services":{"app":{"devices":[{"source":" NVIDIA.COM/GPU= gpu-00000000-0000-0000-0000-000000000000 ","target":"/dev/x","permissions":"rwm"}]}}}'
+shape pin-loose-case '{"services":{"app":{"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","capabilities":["gpu"],"device_ids":[" gpu-00000000-0000-0000-0000-000000000000 "]}]}}},"environment":["NVIDIA_VISIBLE_DEVICES=gpu-11111111-1111-1111-1111-111111111111"],"gpus":[{"device_ids":["gpu-22222222-2222-2222-2222-222222222222"]},"gpu-00000000-0000-0000-0000-000000000000"]}}}'
+shape junk-ids '{"services":{"app":{"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","capabilities":["gpu"],"device_ids":["GPU-12"]}]}}}}}}'
 shape run-void '{"services":{"app":{"runtime":"nvidia","environment":{"NVIDIA_VISIBLE_DEVICES":"void"}}}}'
 t ok "list sees all GPU request shapes" ./svcctl list
 grep -qE '^leg-shape .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: gpus:all shape not flagged"; }
@@ -157,6 +165,8 @@ grep -qE "^pin-run .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: runtime:nvidia +
 grep -qE "^pin-gpus .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: gpus dict with device_ids not read as pinned"; }
 grep -qE "^pin-cdi .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: CDI device with uuid not read as pinned"; }
 grep -qE "^pin-cdi-case .*gpu=$U0$" "$T/out" || { bad=1; echo "FAIL: CDI source with padding/wrong case not normalized to the host UUID"; }
+grep -qE "^pin-loose-case .*gpu=$U0,GPU-11111111-1111-1111-1111-111111111111,GPU-22222222-2222-2222-2222-222222222222$" "$T/out" || { bad=1; echo "FAIL: a lowercase/padded pin reached the lock keys un-normalized (norm reverted at that ingest point?)"; }
+grep -qE '^junk-ids .*INVALID: requests a GPU' "$T/out" || { bad=1; echo "FAIL: non-canonical GPU-12 token treated as a pin instead of an unpinned grant"; }
 grep -qE '^run-void .*gpu=-$' "$T/out" || { bad=1; echo "FAIL: runtime:nvidia + void treated as a GPU request"; }
 # hard grants outrank pins and void: compose ACCEPTS these mixes (live-verified on compose v5.6.0)
 shape mix-hard '{"services":{"app":{"gpus":[{"count":-1}],"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","capabilities":["gpu"],"device_ids":["'"$U0"'"]}]}}}}}}'
@@ -217,6 +227,15 @@ t ok "relative SVCCTL_ROOT still matches absolute working_dir labels" env SVCCTL
 ln -s "$T/ai" "$T/lai"
 t ok "symlinked SVCCTL_ROOT sweeps every path form" env SVCCTL_ROOT="$T/lai" ./svcctl up s2
 log_has "sweep emitted the operator-form root path" "working_dir=$T/lai/"
+
+# the sweep is not gated by the name pattern: a folder svcctl refuses to manage can still hold the GPU
+echo '[{"State":"exited"}]' >"$T/ai/y1/ps.json"; echo '[{"State":"exited"}]' >"$T/ai/y2/ps.json"   # release the concurrency-case holders on the third GPU
+mkdir -p "$T/ai/jnk@name"; touch "$T/ai/jnk@name/docker-compose.yml"
+echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/jnk@name/config.json"
+echo '[{"State":"running"}]' >"$T/ai/jnk@name/ps.json"
+t no "out-of-pattern folder holding a running GPU container blocks the start" ./svcctl up y1
+out_has "junk-name holder refusal names it" "jnk@name(unverifiable)"
+rm -rf "$T/ai/jnk@name"
 
 # selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
 mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"

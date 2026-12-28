@@ -13,6 +13,7 @@ if [[ -r "$SVCCTL_CONF" ]]; then
 fi
 ROOT="${SVCCTL_ROOT:-/srv/ai}"                                      # default; set SVCCTL_ROOT in $SVCCTL_CONF to relocate
 ROOT_FORM="$ROOT"                                                   # the form the operator wrote: containers started through that form carry it in their working_dir label
+[[ "$ROOT_FORM" == "/" ]] || ROOT_FORM="${ROOT_FORM%/}"             # a trailing slash would build label paths no daemon ever emitted
 ROOT="$(realpath -m "$ROOT" 2>/dev/null || printf '%s' "$ROOT")"    # absolute: compose labels absolute working_dir; a relative root would never match them
 ENTITIES="${SVCCTL_ENTITIES:-/etc/OliveTin/entities/services.json}"  # conf can relocate too
 LOCK="${SVCCTL_LOCK:-/run/lock/svcctl.lock}"                        # same; up/down never run without root outside sudo
@@ -82,8 +83,9 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
                 hard = True
     for dv in svc.get("devices") or []:
         s = str((dv.get("source") if isinstance(dv, dict) else dv) or "")
-        if norm(s).startswith("NVIDIA.COM/GPU="):  # service-level CDI devices count only under the exact nvidia CDI prefix
-            q = norm(s.split("=", 1)[1])
+        ns = norm(s).replace(" ", "")  # CDI device names contain no spaces: normalize padding anywhere in the prefix
+        if ns.startswith("NVIDIA.COM/GPU="):  # service-level CDI devices count only under the exact nvidia CDI prefix
+            q = norm(ns.split("=", 1)[1])
             if UUID.match(q):
                 ids.add(q)
             else:
@@ -92,7 +94,7 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
             hard = True  # classic host-device passthrough (/dev/nvidia0 etc.): real GPU access the pin system cannot name
     if hard or (runtime_n and not ids and not no_gpu):  # hard grants count even when other fields pin UUIDs
         if len(host) == 1:  # the single-GPU exception
-            ids.add(host[0])
+            ids.add(norm(host[0]))  # real nvidia-smi emits lowercase hex: the resolved host UUID must canonicalize like every pin or overlap() misses it
         else:
             bad.append(name)
     uuids |= ids

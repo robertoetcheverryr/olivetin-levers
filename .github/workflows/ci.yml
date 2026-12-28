@@ -56,15 +56,14 @@ jobs:
           set -euo pipefail
           getent group svcapi || sudo groupadd svcapi   # the refresh step chowns to this group as root (same as install.sh)
           BB=busybox@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
-          G=GPU-00000000-0000-0000-0000-000000000000   # fake UUID: the GPU-starting pair pins via NVIDIA_VISIBLE_DEVICES only — plain containers, no nvidia runtime needed to start
+          G=GPU-00000000-0000-0000-0000-000000000000   # fake UUID: only parse paths run on this GPU-less host; the one container that STARTS pins via NVIDIA_VISIBLE_DEVICES (plain, runner-safe)
           T="$(mktemp -d)"
           mkdir -p "$T/ent"
-          for d in nogpu shrd gpu-pin gpu-env gpu-env2 gpu-legacy gpu-cdi gpu-runtime gpu-void gpu-pin-runtime gpu-pin-cdi gpu-runt-void gpu-count gpu-nvdall gpu-nvdidx gpu-none gpu-lbl gpu-devcls gpu-voidmix swd gpu-want brk; do mkdir -p "$T/ai/$d" && touch "$T/ai/$d/docker-compose.yml"; done
+          for d in nogpu shrd gpu-pin gpu-env gpu-legacy gpu-cdi gpu-runtime gpu-void gpu-pin-runtime gpu-pin-cdi gpu-runt-void gpu-count gpu-nvdall gpu-nvdidx gpu-none gpu-lbl gpu-devcls gpu-voidmix swd gpu-want brk; do mkdir -p "$T/ai/$d" && touch "$T/ai/$d/docker-compose.yml"; done
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n' "$BB" >"$T/ai/nogpu/docker-compose.yml"
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.shared: "true"}\n' "$BB" >"$T/ai/shrd/docker-compose.yml"
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, capabilities: [gpu], device_ids: ["%s"]}]}}}\n' "$BB" "$G" >"$T/ai/gpu-pin/docker-compose.yml"
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-env/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-env2/docker-compose.yml"
           printf 'this: is: not: valid: yaml:\n' >"$T/ai/brk/docker-compose.yml"   # broken compose: real parser error path
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    gpus: all\n' "$BB" >"$T/ai/gpu-legacy/docker-compose.yml"
           printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    devices: ["nvidia.com/gpu=all"]\n' "$BB" >"$T/ai/gpu-cdi/docker-compose.yml"
@@ -88,8 +87,8 @@ jobs:
           grep -q 'brk .*INVALID: cannot read the compose file' <<<"$out" || { echo "broken folder not flagged INVALID"; exit 1; }
           grep -q 'nogpu' <<<"$out" || { echo "healthy services hidden by the broken folder"; exit 1; }
           if ./svcctl up brk; then echo "up accepted a broken folder"; exit 1; fi
-          # the two GPU declaration shapes must each resolve to the pinned UUID through real compose config output
-          [ "$(grep -c "gpu=$G" <<<"$out")" -eq 6 ] || { echo "pinned GPU shapes failed to resolve to the UUID (want 6 lines)"; exit 1; }
+          # every pinned GPU declaration shape must resolve to the UUID through real compose config output
+          [ "$(grep -c "gpu=$G" <<<"$out")" -eq 5 ] || { echo "pinned GPU shapes failed to resolve to the UUID (want 5 lines)"; exit 1; }
           # GPU requests outside deploy.resources must surface as INVALID when no host UUID can resolve them (no nvidia-smi on the runner)
           for s in gpu-legacy gpu-cdi gpu-runtime gpu-count gpu-nvdall gpu-nvdidx gpu-devcls gpu-voidmix; do grep -q "$s .*INVALID: requests a GPU" <<<"$out" || { echo "$s shape not detected"; exit 1; }; done
           grep -q 'gpu-void .*gpu=-' <<<"$out" || { echo "NVIDIA_VISIBLE_DEVICES=void misread as a GPU request"; exit 1; }
@@ -121,9 +120,9 @@ jobs:
           chmod +x "$T/failbin/docker"
           if out5="$(PATH="$T/failbin:$PATH" ./svcctl up gpu-pin 2>&1)"; then echo "docker query failure was not refused"; exit 1; fi
           grep -q "cannot query docker" <<<"$out5" || { echo "query-failure message missing:"; echo "$out5"; exit 1; }
-          # real exclusivity on real containers: two services pinned to one UUID may never both start.
-          # holder and rival pin via NVIDIA_VISIBLE_DEVICES (plain containers): the GitHub runner has no nvidia runtime,
-          # and a device_requests service that would actually start cannot be created there.
+          # real exclusivity on real containers: the holder gpu-env pins via NVIDIA_VISIBLE_DEVICES — a plain container the
+          # GPU-less runner can actually start. Rival gpu-want pins via device_ids and is refused at the GPU-overlap check
+          # BEFORE compose is touched, so its device_requests never needs a runtime here.
           ./svcctl up gpu-env
           if out6="$(./svcctl up gpu-want 2>&1)"; then echo "two services on one GPU UUID both started"; exit 1; fi
           grep -q "gpu-env" <<<"$out6" || { echo "exclusivity refusal did not name the holder:"; echo "$out6"; exit 1; }
