@@ -37,7 +37,7 @@ fi
 case "$2" in
   config) cat "$PWD/config.json" ;;
   ps) cat "$PWD/ps.json" ;;
-  up) if [ -n "${SVCCTL_FAKE_UP_FAIL:-}" ]; then echo "fake: pull denied" >&2; exit 5; fi; echo '[{"State":"running"}]' >"$PWD/ps.json" ;;
+  up) if [ -n "${SVCCTL_FAKE_UP_FAIL:-}" ]; then echo "fake: pull denied" >&2; exit 5; fi; [ -n "${SVCCTL_FAKE_UP_SLEEP:-}" ] && sleep "$SVCCTL_FAKE_UP_SLEEP"; echo '[{"State":"running"}]' >"$PWD/ps.json" ;;
   stop) echo '[{"State":"exited"}]' >"$PWD/ps.json" ;;
   *) exit 9 ;;   # "compose down" lands here
 esac
@@ -297,9 +297,10 @@ out_has "unknown-hold refusal says acquire again" "svcctl up h1 to acquire"
 t no "down refuses while a hold is live" ./svcctl down h1
 out_has "down refusal names the override path" "force-down"
 log_lacks "refused down never touched docker" "h1 compose stop"
-hid2="$(env SVCCTL_HOLD_TTL=3600 ./svcctl up h1 | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"   # second holder joins; compose must NOT re-run (recreate would cut off the first)
+hid2="$(env SVCCTL_HOLD_TTL=3600 ./svcctl up h1 | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"   # second holder joins: compose re-runs ONLY with --no-recreate (revive dead containers, never recreate the running one mid-request)
 if [ -z "$hid2" ] || [ "$hid2" = "$hid" ]; then bad=1; echo "FAIL: second hold missing or not distinct"; fi
-c="$(grep -c "^h1 compose up" "$T/log")"; [ "$c" -eq 1 ] || { bad=1; echo "FAIL: up -d ran $c times for one service (running short-circuit broken)"; }
+c="$(grep -c "^h1 compose up -d$" "$T/log")"; [ "$c" -eq 1 ] || { bad=1; echo "FAIL: full recreate ran $c times for one service (running branch must only use --no-recreate)"; }
+log_has "second holder joined via --no-recreate" "h1 compose up -d --no-recreate"
 t ok "release first hold" ./svcctl release h1 "$hid"
 t no "down still refuses while second hold lives" ./svcctl down h1
 t ok "force-down pierces holds" ./svcctl force-down h1
@@ -371,6 +372,17 @@ PY
 t ok "list text annotates the held service" ./svcctl list
 out_has "text list shows holds=1 for h1" "h1" 
 grep -E "^h1 .*holds=1" "$T/out" || { bad=1; echo "FAIL: text list missing holds=1 annotation"; }
+
+# half-dead stack + slow compose (auditor round): a running sidecar must not mask an exited model, and a
+# slow compose must not hand back an already-eaten TTL — the hold is stamped at handoff, not at dispatch.
+svc rv1 none   # running-branch path: GPU-free, the blocker sweep is not on this route
+echo '[{"State":"running"},{"State":"exited"}]' >"$T/ai/rv1/ps.json"   # sidecar up, model exited: state() says running
+out_rv="$(env SVCCTL_HOLD_TTL=30 SVCCTL_FAKE_UP_SLEEP=4 ./svcctl up rv1)"
+log_has "half-dead stack revived with compose up --no-recreate" "rv1 compose up -d --no-recreate"
+rem="$(python3 -I -c 'import json,sys,time; h=json.load(open(sys.argv[1])); print(max(v["e"] for v in h.values())-int(time.time()))' "$T/holds/rv1.json")"
+[ "$rem" -ge 29 ] || { bad=1; echo "FAIL: slow compose handed back an eaten TTL (only ${rem}s of 30s live at handoff)"; }
+hid_rv="$(printf '%s\n' "$out_rv" | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"
+t ok "release after handoff-fresh check" ./svcctl release rv1 "$hid_rv"
 
 # selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
 mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"

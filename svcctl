@@ -357,17 +357,27 @@ cmd_up() {
   [[ -z "${NOTE[$x]}" ]] || die "refusing to start $x: ${NOTE[$x]}"
   # One global lock over every decision of this command, the state read included: a second up that queues
   # behind the first re-reads the state under the lock (the first one just started the container -> the
-  # short-circuit path, never a second compose up -d), and an up can never land a hold while a down is
+  # revive path: compose up -d --no-recreate, which starts dead containers and never recreates running
+  # ones), and an up can never land a hold while a down is
   # between its holds check and its stop - both verbs decide under the same lock.
   { exec 9>"$LOCK"; } 2>/dev/null || die "cannot open the lock file $LOCK"
   flock 9 || die "cannot lock $LOCK"
+  NOW="${SVCCTL_NOW:-$(date +%s)}"   # the dispatch clock is stale for expiry: the lock wait and the compose run below eat the TTL before the caller sees the hold (SVCCTL_NOW pins it in tests)
   state "$x"
   if [[ "$ST" == running ]]; then
-    # already running: add a hold and touch nothing else. compose up -d on a RUNNING service is never safe
-    # here: after a config edit it can RECREATE the container and cut off every current holder mid-request.
+    # running = ANY container of the stack is up (state() definition) — which also covers a HALF-DEAD stack:
+    # model exited while a sidecar still runs. --no-recreate starts the dead containers and never touches
+    # running ones, so a config edit cannot RECREATE a container and cut off current holders mid-request
+    # (applying a config edit to a live stack is a deliberate down + up).
     hid="$(openssl rand -hex 8)"
     holds_lock_do add "$x" "$hid" "$HOLD_TTL" || die "cannot write the holds file for $x"
     hold_hint "$x" "$hid"
+    if ! (cd "$ROOT/$x" && docker compose up -d --no-recreate); then
+      holds_lock_do del "$x" "$hid" || true
+      die "docker compose up --no-recreate failed for $x; its new hold was released, nobody else's holds were touched"
+    fi
+    NOW="${SVCCTL_NOW:-$(date +%s)}"   # re-stamp at handoff (see the fresh-start path below)
+    holds_lock_do renew "$x" "$hid" "$HOLD_TTL" "$HOLD_MAX_AGE" || true   # rc3/4 = hold already gone or max-age-capped mid-wait: honest as-is, the hold line still means what it says
     return
   fi
   discover
@@ -429,6 +439,8 @@ cmd_up() {
     holds_lock_do del "$x" "$hid" || true
     die "docker compose up failed for $x; its new hold was released, nobody else's holds were touched"
   fi
+  NOW="${SVCCTL_NOW:-$(date +%s)}"   # clock at handoff: a long pull must not have eaten the TTL the caller is handed; max-age still caps total life from acquisition
+  holds_lock_do renew "$x" "$hid" "$HOLD_TTL" "$HOLD_MAX_AGE" || true   # rc3 = hold gone (TTL 0 or expired mid-pull), rc4 = max-age cap reached mid-pull: the printed hold stays honest at its current expiry
 }
 
 # stop, never "compose down": containers are kept and the VRAM is freed. Refuses while any live hold exists:

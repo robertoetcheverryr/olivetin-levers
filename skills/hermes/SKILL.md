@@ -20,7 +20,7 @@ Read `logEntry.output` and `logEntry.exitCode`. Non-zero means failed or refused
 
 The acquire/renew/release loop — this is the whole etiquette:
 
-1. `svc_up SERVICE` → first line of `logEntry.output` is `hold <16hex>`; remember it.
+1. `svc_up SERVICE` → first line of `logEntry.output` is `hold <16hex>`; remember it. exit 0 means the container STARTED, not that the model is LOADED: before the first real call, poll the service's health endpoint or retry a cheap request with a short wait — a big model can take minutes to load and a hold does not speed it up.
 2. `svc_renew SERVICE HOLD` **before every round of calls** you make to the service. Renewal follows usage, never a clock: a batch of inferences is a round, a long thinking stretch is not.
 3. Finished: `svc_release SERVICE HOLD`. The service stays up warm — releasing never stops anything, and nothing gets brought down except to free its GPU for something else you actually need.
 4. `svc_down` refuses while other conversations hold the service. The refusal names how many and when the earliest one expires (later holders can renew past that): wait, ask the user, or if a holder crashed, let the user force-stop (that power is theirs alone).

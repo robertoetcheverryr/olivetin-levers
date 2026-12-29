@@ -50,12 +50,13 @@ G=GPU-00000000-0000-0000-0000-000000000000
 T="'"$PARENT"'/bat_tmp/e2e"   # under bat_tmp so the labels-scoped cleanup below can see its containers (mktemp dirs escaped the filter in the 021 run); PARENT spliced from the outer shell (single-quoted body, set -u)
 rm -rf "$T"
 mkdir -p "$T/ent"
-for d in nogpu shrd gpu-pin gpu-env gpu-legacy gpu-cdi gpu-runtime gpu-void gpu-pin-runtime gpu-pin-cdi gpu-runt-void gpu-count gpu-nvdall gpu-nvdidx gpu-none gpu-lbl gpu-devcls gpu-voidmix swd gpu-want brk; do mkdir -p "$T/ai/$d" && touch "$T/ai/$d/docker-compose.yml"; done
+for d in nogpu shrd gpu-pin gpu-env gpu-legacy gpu-cdi gpu-runtime gpu-void gpu-pin-runtime gpu-pin-cdi gpu-runt-void gpu-count gpu-nvdall gpu-nvdidx gpu-none gpu-lbl gpu-devcls gpu-voidmix swd gpu-want brk hd2; do mkdir -p "$T/ai/$d" && touch "$T/ai/$d/docker-compose.yml"; done
 printf "services:\n  app:\n    image: %s\n    command: sleep 3600\n" "$BB" >"$T/ai/nogpu/docker-compose.yml"
 printf "services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.shared: \"true\"}\n" "$BB" >"$T/ai/shrd/docker-compose.yml"
 printf "services:\n  app:\n    image: %s\n    command: sleep 3600\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, capabilities: [gpu], device_ids: [\"%s\"]}]}}}\n" "$BB" "$G" >"$T/ai/gpu-pin/docker-compose.yml"
 printf "services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: \"%s\"}\n" "$BB" "$G" >"$T/ai/gpu-env/docker-compose.yml"
 printf "this: is: not: valid: yaml:\n" >"$T/ai/brk/docker-compose.yml"
+printf "services:\n  a:\n    image: %s\n    command: sleep 3600\n  b:\n    image: %s\n    command: sleep 3600\n" "$BB" "$BB" >"$T/ai/hd2/docker-compose.yml"
 printf "services:\n  app:\n    image: %s\n    command: sleep 3600\n    gpus: all\n" "$BB" >"$T/ai/gpu-legacy/docker-compose.yml"
 printf "services:\n  app:\n    image: %s\n    command: sleep 3600\n    devices: [\"nvidia.com/gpu=all\"]\n" "$BB" >"$T/ai/gpu-cdi/docker-compose.yml"
 printf "services:\n  app:\n    image: %s\n    command: sleep 3600\n    runtime: nvidia\n" "$BB" >"$T/ai/gpu-runtime/docker-compose.yml"
@@ -113,6 +114,18 @@ grep -q "cannot query docker" <<<"$out5" || { echo "query-failure message missin
 if out6="$(./svcctl up gpu-want 2>&1)"; then echo "two services on one GPU UUID both started"; exit 1; fi
 grep -q "gpu-env" <<<"$out6" || { echo "exclusivity refusal did not name the holder:"; echo "$out6"; exit 1; }
 ./svcctl down gpu-env
+# half-dead stack (auditor round): state() says running if ANY container lives. Make the stack
+# half-dead deterministically (plain compose stop of b), then up: it must revive b via --no-recreate
+# and never recreate the running a - container-id stability is the mid-request cutoff guard.
+(cd "$T/ai/hd2" && docker compose up -d)   # the gate owns the half-dead setup, so start the stack outside svcctl
+id_a1="$(cd "$T/ai/hd2" && docker compose ps -a -q a)"
+(cd "$T/ai/hd2" && docker compose stop b)   # deterministic half-dead: a running, b exited
+if ! ./svcctl up hd2 >/dev/null; then echo "half-dead hd2 was refused"; exit 1; fi
+id_a2="$(cd "$T/ai/hd2" && docker compose ps -a -q a)"
+[ "$id_a2" = "$id_a1" ] || { echo "revive recreated the RUNNING container (mid-request cutoff)"; exit 1; }
+st_b="$(docker inspect -f "{{.State.Status}}" "$(cd "$T/ai/hd2" && docker compose ps -a -q b)")"
+[ "$st_b" = running ] || { echo "half-dead stack not revived: b is $st_b"; exit 1; }
+./svcctl down hd2
 '
 
 # 8. e2e on a REAL GPU host, NO shim: the GitHub runner has no GPU, so the truth this gate asserts

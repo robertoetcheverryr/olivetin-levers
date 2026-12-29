@@ -75,7 +75,7 @@ the state shown in OliveTin is as of the last refresh.
 
 ```bash
 git clone --branch v0.1.3 https://github.com/robertoetcheverryr/olivetin-levers.git
-cd olivetin-levers && printf '%s\n' "ed32bc9d11075cce6b58da5093862b86bba13e0f511ca7d57372fa323d0f9394  svcctl" "4b6d9cf162e000e4dfc148cc49b6278207c35a59f9b9c0e3d6a7dbd849026ca8  sudoers/svcapi" "41e54808aa7b16221323f49b5c7ab0be673dfa66f807c79a8f9a40cd307a8c30  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
+cd olivetin-levers && printf '%s\n' "eec02ce2db820d1c425a0e121b94d6558e3922291127d109de490aac1941532c  svcctl" "4b6d9cf162e000e4dfc148cc49b6278207c35a59f9b9c0e3d6a7dbd849026ca8  sudoers/svcapi" "41e54808aa7b16221323f49b5c7ab0be673dfa66f807c79a8f9a40cd307a8c30  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
 ```
 
 Read `install.sh` first (about 40 lines). It asks for the operator password (not echoed) and generates the API keys on the host.
@@ -101,7 +101,7 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 3. svcctl:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/svcctl && echo "ed32bc9d11075cce6b58da5093862b86bba13e0f511ca7d57372fa323d0f9394  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/svcctl && echo "eec02ce2db820d1c425a0e121b94d6558e3922291127d109de490aac1941532c  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
 ```
 
 4. sudoers (syntax-checked first):
@@ -166,7 +166,7 @@ The web UI exists only as the login for the operator's force-stop: action **resu
 
 Every `up` returns a hold — a lease that protects a service from *other agents*, never from humans. The loop:
 
-1. `svcctl up NAME` (or `svc_up`): if stopped, starts it and reserves the hold **before** the compose call (a failed start removes that hold again); if already running, adds the hold and touches nothing — `docker compose up -d` is never run over a live container, because after a config edit it can recreate it and cut off every current holder. The hold line prints right after the reserve, before compose starts: `hold <16hex>` is the first stdout line (in the API response, the first line of `logEntry.output`), and even a start OliveTin kills mid-pull shows its id in the action log.
+1. `svcctl up NAME` (or `svc_up`): if stopped, starts it and reserves the hold **before** the compose call (a failed start removes that hold again); if running, adds the hold and runs `docker compose up -d --no-recreate` — that revives a half-dead stack (an exited model container beside a still-running sidecar) and never recreates a running container, so a config edit cannot cut off current holders mid-request; applying a config edit to a live stack is a deliberate `down` + `up`. The hold's clock is stamped at handoff: it is re-read under the lock and the hold is re-stamped after compose returns, so a long pull or a queue behind another start never eats the TTL you are handed (max age still caps total life from acquisition). The hold line prints right after the reserve, before compose starts: `hold <16hex>` is the first stdout line (in the API response, the first line of `logEntry.output`), and even a start OliveTin kills mid-pull shows its id in the action log.
 2. **Renew before every round of calls** to the service (`svc_renew NAME HOLD`): renewal is triggered by usage, never by watching a clock. TTL (default 1800s) is crash insurance, not a schedule.
 3. `svc_renew` past `SVCCTL_HOLD_MAX_AGE` (default 6h since acquisition) refuses: long work releases and re-acquires, so continued residency is a decision, not an accident. A hold can never *outlive* the max age — renewals stop being able to push the expiry past it — so around the 6h mark an idle hold simply expires first and its `renew` fails with "unknown or expired": either way the answer is re-acquire, never extend.
 4. Done: `svc_release NAME HOLD`. Releasing stops nothing — the service stays up warm; nothing should ever be brought down except to free its GPU for something else. Releasing an id that is not in the ledger (typo, expired) fails visibly; it never reports a silent success.
