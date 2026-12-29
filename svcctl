@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # svcctl - start/stop compose services under /srv/ai with GPU mutual exclusion. Run as root (via sudo).
-#   svcctl list | status [name] | up <name> | down <name> | refresh
+#   svcctl list | status [name] | up <name> | down <name> | renew <name> <hold> | release <name> <hold> | force-down <name> | refresh
 # Service labels: svcctl.exclude: "true" hides a folder; svcctl.shared: "true" lets it share a GPU with other shared services.
 set -euo pipefail
 export LC_ALL=C   # so [A-Za-z] in the name check means ASCII only
@@ -17,9 +17,13 @@ ROOT_FORM="$ROOT"                                                   # the form t
 ROOT="$(realpath -m "$ROOT" 2>/dev/null || printf '%s' "$ROOT")"    # absolute: compose labels absolute working_dir; a relative root would never match them
 ENTITIES="${SVCCTL_ENTITIES:-/etc/OliveTin/entities/services.json}"  # conf can relocate too
 LOCK="${SVCCTL_LOCK:-/run/lock/svcctl.lock}"                        # same; up/down never run without root outside sudo
+HOLDDIR="${SVCCTL_HOLDDIR:-/run/svcctl/holds}"                      # holds: one json file per service {hold-id: {a: acquired, e: expires}}
+HOLDLOCK="${SVCCTL_HOLDLOCK:-/run/lock/svcctl-holds.lock}"          # short lock around hold-file read-modify-write; renewals never wait on compose
+HOLD_TTL="${SVCCTL_HOLD_TTL:-1800}"                                 # seconds a hold lives past its last acquire/renew (crash insurance, not a schedule)
+HOLD_MAX_AGE="${SVCCTL_HOLD_MAX_AGE:-21600}"                        # renewal cap since acquisition: long work must release + re-acquire (fresh judgement)
 
 die() { echo "svcctl: $*" >&2; exit 1; }
-usage() { echo "usage: svcctl list | status [name] | up <name> | down <name> | refresh" >&2; exit 2; }
+usage() { echo "usage: svcctl list [--json] | status [name] | up <name> | down <name> | renew <name> <hold> | release <name> <hold> | force-down <name> | refresh" >&2; exit 2; }
 
 # stdin: docker compose config --format json; argv[1]: the host's GPU UUIDs, comma separated.
 # stdout: exclude|shared|uuids|note  (note is set when a service wants a GPU it cannot name by UUID)
@@ -160,9 +164,91 @@ PY
 PY_LIST='import sys, json
 out = []
 for line in sys.stdin:
-    n, st, sh, gpu, bad, note = line.rstrip("\n").split(chr(31))
-    out.append({"name": n, "state": st, "shared": sh == "true", "gpu": gpu or None, "valid": bad != "1", "error": note or None})
+    n, st, sh, gpu, bad, note, hold = line.rstrip("\n").split(chr(31))
+    hc, _, he = hold.partition("|")
+    out.append({"name": n, "state": st, "shared": sh == "true", "gpu": gpu or None, "valid": bad != "1", "error": note or None,
+                "holds": int(hc) if hc.isdigit() else -1, "holds_expires": int(he) if he.isdigit() else None})
 print(json.dumps(out))'
+
+# Holds coordination (polite-agent interference only; the GPU sweep is the hard boundary).
+# Subcommands (argv): check|add|del|renew|clear_now <file> <now> [hold [ttl [maxage]]]. Writes are atomic (mkstemp+replace).
+# check prunes expired at read (no daemon); renew exit: 3 unknown/expired, 4 max-age (never a lie of a renewed dead hold).
+# check stdout: line1 "<count>|<min-expiry-epoch or ->", line2 the pruned json. Any corrupt or type-mangled file exits 7: fail closed, never silently empty.
+read -r -d '' PY_HOLDS <<'PY' || true
+import json, os, sys, tempfile
+cmd, f, now = sys.argv[1], sys.argv[2], int(sys.argv[3])
+def bad_file():
+    print("corrupt holds file", file=sys.stderr)
+    sys.exit(7)
+def put(h):
+    d = os.path.dirname(f) or "."
+    os.makedirs(d, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".h.")
+    try:
+        with os.fdopen(fd, "w") as w:
+            json.dump(h, w)
+        os.chmod(tmp, 0o600)
+        os.replace(tmp, f)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+if cmd == "clear_now":
+    put({})   # force-down's authority clear: replace the file WITHOUT reading it — its content is discarded, so validating the unreadable would defeat the override (and deadlock `up` on the same file)
+    sys.exit(0)
+try:
+    with open(f) as fh:
+        h = json.load(fh)
+except FileNotFoundError:
+    h = None
+except ValueError:
+    bad_file()
+if h is not None and not isinstance(h, dict):
+    bad_file()
+if h is not None and cmd != "check" and any((not isinstance(v, dict)) or "a" not in v or "e" not in v for v in h.values()):
+    bad_file()
+def live(v):
+    try:
+        a, e = v["a"], v["e"]
+    except (KeyError, TypeError):
+        bad_file()
+    if isinstance(a, bool) or isinstance(e, bool) or not isinstance(a, int) or not isinstance(e, int):
+        bad_file()   # a mangled epoch is corruption too: fail closed, never silently prune a live holder to dead
+    return e > now
+if cmd == "check":
+    if h is None:
+        print("0|-")
+        print("{}")
+    else:
+        h = {k: v for k, v in h.items() if live(v)}   # prune at read: idempotent, a clean rewrite is the prune
+        put(h)
+        print("%d|%s" % (len(h), min((v["e"] for v in h.values()), default="-")))
+        print(json.dumps(h))
+elif h is None and cmd in ("del", "renew"):
+    sys.exit(3)
+elif cmd == "add":
+    if h is None:
+        h = {}
+    h[sys.argv[4]] = {"a": now, "e": now + int(sys.argv[5])}
+    put(h)
+elif cmd == "del":
+    if sys.argv[4] not in h:
+        sys.exit(3)   # release reports the truth: this id is not in the ledger (unknown/expired/another service)
+    h.pop(sys.argv[4])
+    put(h)
+elif cmd == "renew":
+    k, ttl, maxage = sys.argv[4], int(sys.argv[5]), int(sys.argv[6])
+    if k not in h or not live(h[k]):
+        sys.exit(3)
+    if now - int(h[k]["a"]) > maxage:
+        sys.exit(4)
+    ne = min(now + ttl, int(h[k]["a"]) + maxage)
+    if ne <= now:
+        sys.exit(4)   # the max-age clamp cannot extend past the expiry: say max-age, do not "renew" a dead hold
+    h[k]["e"] = ne
+    put(h)
+else:
+    sys.exit(9)
+PY
 
 HOST_GPUS="$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | tr -d ' ' | paste -sd, - || true)"
 declare -A SHARED GPUS NOTE BROKEN
@@ -170,6 +256,11 @@ NAMES=()
 ST=""
 
 valid() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]; }
+valid_hold() { [[ "$1" =~ ^[0-9a-f]{16}$ ]]; }   # shape gate runs before anything reaches docker: OliveTin 3000.24.1 cannot validate arguments
+
+holds_lock_do() {  # holds_lock_do <sub> <name> [hold [ttl [maxage]]]: one flock around the whole read-modify-write
+  ( exec 8>"$HOLDLOCK" && flock 8 && python3 -I -c "$PY_HOLDS" "$1" "$HOLDDIR/$2.json" "$NOW" "${@:3}" )
+}
 
 # load <name>: fills SHARED/GPUS/NOTE (+BROKEN when the compose cannot be read). Fails if the folder is missing or excluded.
 load() {
@@ -209,10 +300,14 @@ state() {
 }
 
 line() {
+  local hs hcnt
+  hs="$(holds_lock_do check "$1" 2>/dev/null | head -n1 || true)"; hcnt="${hs%%|*}"
+  [[ "$hcnt" =~ ^[0-9]+$ ]] || hcnt="?"
+  [[ "$hcnt" == 0 ]] && hcnt="" || hcnt=" holds=$hcnt"
   if [[ "${BROKEN[$1]:-}" == true ]]; then
-    printf '%-24s %-8s shared=%-5s gpu=%s  INVALID: %s\n' "$1" "-" "false" "-" "${NOTE[$1]}"
+    printf '%-24s %-8s shared=%-5s gpu=%s  INVALID: %s%s\n' "$1" "-" "false" "-" "${NOTE[$1]}" "$hcnt"
   else
-    state "$1"; printf '%-24s %-8s shared=%-5s gpu=%s%s\n' "$1" "$ST" "${SHARED[$1]}" "${GPUS[$1]:--}" "${NOTE[$1]:+  INVALID: ${NOTE[$1]}}"
+    state "$1"; printf '%-24s %-8s shared=%-5s gpu=%s%s%s\n' "$1" "$ST" "${SHARED[$1]}" "${GPUS[$1]:--}" "${NOTE[$1]:+  INVALID: ${NOTE[$1]}}" "$hcnt"
   fi
 }
 
@@ -239,24 +334,42 @@ cmd_list() {
   # notes (arbitrary compose text) cannot break the field split; python emits JSON.
   local recs=()
   for n in "${NAMES[@]}"; do
+    hs="$(holds_lock_do check "$n" 2>/dev/null | head -n1 || true)"; [[ "$hs" == *"|"* ]] || hs="-|-"
     if [[ "${BROKEN[$n]:-}" == true ]]; then
-      recs+=("$n"$'\x1f'"-"$'\x1f'"false"$'\x1f'""$'\x1f'"1"$'\x1f'"${NOTE[$n]:-}")
+      recs+=("$n"$'\x1f'"-"$'\x1f'"false"$'\x1f'""$'\x1f'"1"$'\x1f'"${NOTE[$n]:-}"$'\x1f'"$hs")
     else
       state "$n"
-      recs+=("$n"$'\x1f'"$ST"$'\x1f'"${SHARED[$n]}"$'\x1f'"${GPUS[$n]:-}"$'\x1f'"${NOTE[$n]:+1}"$'\x1f'"${NOTE[$n]:-}")
+      recs+=("$n"$'\x1f'"$ST"$'\x1f'"${SHARED[$n]}"$'\x1f'"${GPUS[$n]:-}"$'\x1f'"${NOTE[$n]:+1}"$'\x1f'"${NOTE[$n]:-}"$'\x1f'"$hs")
     fi
   done
   [[ ${#recs[@]} -eq 0 ]] && { echo "[]"; return; }
   printf '%s\n' "${recs[@]}" | python3 -I -c "$PY_LIST"
 }
 
+hold_hint() {  # machine line first (agents parse "hold <id>"), human guidance second
+  printf 'hold %s\n' "$2"
+  printf 'renew before each usage round: svcctl renew %s %s; release when done (the service stays up): svcctl release %s %s\n' "$1" "$2" "$1" "$2"
+}
+
 cmd_up() {
-  local x="${1:-}" y blockers=""
+  local x="${1:-}" y blockers="" hid
   one "$@"
   [[ -z "${NOTE[$x]}" ]] || die "refusing to start $x: ${NOTE[$x]}"
-  # close the check-then-act window: hold one global lock from the exclusivity check through the start
+  # One global lock over every decision of this command, the state read included: a second up that queues
+  # behind the first re-reads the state under the lock (the first one just started the container -> the
+  # short-circuit path, never a second compose up -d), and an up can never land a hold while a down is
+  # between its holds check and its stop - both verbs decide under the same lock.
   { exec 9>"$LOCK"; } 2>/dev/null || die "cannot open the lock file $LOCK"
   flock 9 || die "cannot lock $LOCK"
+  state "$x"
+  if [[ "$ST" == running ]]; then
+    # already running: add a hold and touch nothing else. compose up -d on a RUNNING service is never safe
+    # here: after a config edit it can RECREATE the container and cut off every current holder mid-request.
+    hid="$(openssl rand -hex 8)"
+    holds_lock_do add "$x" "$hid" "$HOLD_TTL" || die "cannot write the holds file for $x"
+    hold_hint "$x" "$hid"
+    return
+  fi
   discover
   for y in "${NAMES[@]}"; do
     [[ "$y" != "$x" ]] || continue
@@ -305,18 +418,95 @@ cmd_up() {
     done
     rm -f "$errf"
   fi
-  [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (svcctl down <name> if it is a listed service; otherwise stop the blocking containers directly)"
-  (cd "$ROOT/$x" && docker compose up -d)
+  [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (down it with svcctl down <name> — if that refuses, its holder must release first; unmanaged containers: stop them directly)"
+  # reserve the hold BEFORE the slow compose call: renew/release take only the holds lock and never wait on a pull.
+  # The machine line prints right after the reserve, before compose starts: an up that OliveTin kills mid-pull
+  # still shows its hold id in the action log, so the id is never stranded (and it stays the first stdout line).
+  hid="$(openssl rand -hex 8)"
+  holds_lock_do add "$x" "$hid" "$HOLD_TTL" || die "cannot write the holds file for $x"
+  hold_hint "$x" "$hid"
+  if ! (cd "$ROOT/$x" && docker compose up -d); then
+    holds_lock_do del "$x" "$hid" || true
+    die "docker compose up failed for $x; its new hold was released, nobody else's holds were touched"
+  fi
 }
 
-# stop, never "compose down": containers are kept and the VRAM is freed
-cmd_down() { one "$@"; (cd "$ROOT/$1" && docker compose stop); }
+# stop, never "compose down": containers are kept and the VRAM is freed. Refuses while any live hold exists:
+# the global lock serialises this with up, the holds lock spans check->stop, so no hold can land mid-down.
+cmd_down() {
+  local x="${1:-}" hs cnt minexp mins
+  one "$@"
+  { exec 9>"$LOCK"; } 2>/dev/null || die "cannot open the lock file $LOCK"
+  flock 9 || die "cannot lock $LOCK"
+  NOW="${SVCCTL_NOW:-$(date +%s)}"   # the lock wait can span a whole image pull: expiry arithmetic must use a fresh clock, not dispatch time (SVCCTL_NOW pins it in tests)
+  if ! hs="$(holds_lock_do check "$x" 2>&1)"; then
+    die "refusing to stop $x: cannot read its holds (${hs:-unknown}); human override: svcctl force-down $x"
+  fi
+  hs="${hs%%$'\n'*}"; cnt="${hs%%|*}"; minexp="${hs#*|}"
+  if [[ "$cnt" != 0 ]]; then
+    if [[ "$minexp" =~ ^[0-9]+$ ]]; then mins=$(( (minexp - NOW + 59) / 60 )); (( mins < 1 )) && mins=1; else mins="?"; fi
+    die "refusing to stop $x: $cnt live hold(s); the earliest one expires in ~${mins} min, later ones can renew past it. Holders renew per usage round; ask one to svcctl release $x <hold>, or wait it out. Human override: svcctl force-down $x"
+  fi
+  (cd "$ROOT/$x" && docker compose stop)
+}
+
+# authority stop: pierces holds (behind it sits the operator-only API action), then clears them:
+# a stopped model has no users; every holder must acquire again after it comes back.
+cmd_force_down() {
+  local x="${1:-}" hs cnt
+  one "$@"
+  { exec 9>"$LOCK"; } 2>/dev/null || die "cannot open the lock file $LOCK"
+  flock 9 || die "cannot lock $LOCK"
+  (cd "$ROOT/$x" && docker compose stop)
+  hs="$(holds_lock_do check "$x" 2>/dev/null | head -n1 || true)"; cnt="${hs%%|*}"
+  [[ "$cnt" =~ ^[0-9]+$ ]] || cnt="?"
+  holds_lock_do clear_now "$x" || die "stopped $x, but the holds file could not be replaced; fix as root: rm $HOLDDIR/$x.json"
+  printf 'stopped %s; cleared %s hold(s). Every previous holder must svcctl up %s again to acquire a fresh hold.\n' "$x" "$cnt" "$x"
+}
+
+cmd_renew() {
+  local x="${1:-}" hid="${2:-}" rc=0
+  [[ $# -eq 2 ]] || die "usage: svcctl renew <name> <hold>"
+  valid_hold "$hid" || die "the hold id is the 16 lowercase hex characters printed by svcctl up"
+  one "$1"
+  holds_lock_do renew "$x" "$hid" "$HOLD_TTL" "$HOLD_MAX_AGE" || rc=$?
+  case "$rc" in
+    0) printf 'renewed %s\n' "$hid" ;;
+    3) die "unknown or expired hold $hid for $x: you are not holding it. svcctl up $x to acquire (the service may not be yours to take)" ;;
+    4) die "hold $hid for $x passed its max age: release and svcctl up $x again. A long job re-acquires; it does not extend forever." ;;
+    7) die "corrupt holds file for $x — refusing to renew; fix as root (rm $HOLDDIR/$x.json)" ;;
+    *) die "cannot renew the holds of $x" ;;
+  esac
+}
+
+cmd_release() {
+  local x="${1:-}" hid="${2:-}" rc=0
+  [[ $# -eq 2 ]] || die "usage: svcctl release <name> <hold>"
+  valid_hold "$hid" || die "the hold id is the 16 lowercase hex characters printed by svcctl up"
+  one "$1"
+  holds_lock_do del "$x" "$hid" || rc=$?
+  case "$rc" in
+    0) printf 'released %s (nothing was stopped: releasing never touches the service)\n' "$hid" ;;
+    3) die "unknown or already-expired hold $hid for $x: not yours to release. Check the id from svcctl up; if it expired you are no longer holding the service" ;;
+    7) die "corrupt holds file for $x — refusing to release; fix as root (rm $HOLDDIR/$x.json)" ;;
+    *) die "cannot write the holds file for $x" ;;
+  esac
+}
 
 # Atomic: write a temp file next to the target, then rename over it. Invalid services stay out.
 cmd_refresh() {
-  local tmp n
+  local tmp n hf hn known
   [[ -d "$ENTITIES" ]] && die "entities path $ENTITIES is a directory (mv would move into it and report success)"
   discover
+  # Prune hold files of folders this scan does not know (deleted, renamed, or since-excluded):
+  # holds are keyed by name alone, so an orphan file would block the NEXT service to wear that name.
+  for hf in "$HOLDDIR"/*.json; do
+    [[ -e "$hf" ]] || continue
+    hn="${hf##*/}"; hn="${hn%.json}"
+    known=""
+    for n in "${NAMES[@]}"; do [[ "$n" == "$hn" ]] && { known=1; break; }; done
+    [[ -n "$known" ]] || rm -f -- "$hf"
+  done
   tmp="$(mktemp "$(dirname "$ENTITIES")/.services.XXXXXX" 2>/dev/null)" || die "cannot create a temp file next to $ENTITIES"
   trap 'rm -f "$tmp"' EXIT     # any mid-loop die must not leave the temp beside the entities file
   for n in "${NAMES[@]}"; do
@@ -331,6 +521,7 @@ cmd_refresh() {
 }
 
 verb="${1:-}"; shift || usage
+NOW="${SVCCTL_NOW:-$(date +%s)}"   # hold expiry arithmetic reference: one read per command, monotonic-enough for TTL seconds; SVCCTL_NOW is the test hook that pins the clock (expiry-equality edge)
 [[ -d "$ROOT" ]] || die "service root '$ROOT' does not exist (check SVCCTL_ROOT in $SVCCTL_CONF)"
 case "$verb" in
   list)  if [[ $# -eq 0 ]]; then cmd_list
@@ -338,6 +529,6 @@ case "$verb" in
          else usage; fi ;;
   refresh) [[ $# -eq 0 ]] || usage; cmd_refresh ;;
   status)       if [[ $# -eq 0 ]]; then cmd_list; else one "$@"; line "$1"; fi ;;
-  up|down)      "cmd_$verb" "$@" ;;
+  up|down|renew|release|force-down) "cmd_${verb//-/_}" "$@" ;;
   *)            usage ;;
 esac

@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.." || exit 1
 T="$(mktemp -d)"; export T; trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/bin" "$T/ai" "$T/ent"
 export PATH="$T/bin:$PATH" SVCCTL_ROOT="$T/ai" SVCCTL_ENTITIES="$T/ent/services.json" SVCCTL_LOCK="$T/lock"
+export SVCCTL_HOLDDIR="$T/holds" SVCCTL_HOLDLOCK="$T/holdlock" SVCCTL_HOLD_TTL=0   # TTL 0: holds expire on birth unless a holds test overrides it per call
 U0=GPU-00000000-0000-0000-0000-000000000000
 U2=GPU-22222222-2222-2222-2222-222222222222   # third fake GPU: the concurrency case below runs two exclusives on it, free of any running fixture
 printf '%s\n%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 "$U2" >"$T/gpus"   # three GPUs
@@ -36,7 +37,7 @@ fi
 case "$2" in
   config) cat "$PWD/config.json" ;;
   ps) cat "$PWD/ps.json" ;;
-  up) echo '[{"State":"running"}]' >"$PWD/ps.json" ;;
+  up) if [ -n "${SVCCTL_FAKE_UP_FAIL:-}" ]; then echo "fake: pull denied" >&2; exit 5; fi; echo '[{"State":"running"}]' >"$PWD/ps.json" ;;
   stop) echo '[{"State":"exited"}]' >"$PWD/ps.json" ;;
   *) exit 9 ;;   # "compose down" lands here
 esac
@@ -124,9 +125,10 @@ d = json.load(open(sys.argv[1]))
 names = [e["name"] for e in d]
 assert "e1" in names and "bad" in names and "n1" in names and "hidden" not in names
 assert names == sorted(names) and len(names) == len(set(names))
-assert all(sorted(e) == ["error", "gpu", "name", "shared", "state", "valid"] for e in d)
+assert all(sorted(e) == ["error", "gpu", "holds", "holds_expires", "name", "shared", "state", "valid"] for e in d)
 e1 = [e for e in d if e["name"] == "e1"][0]
 assert e1["state"] == "running" and e1["gpu"].startswith("GPU-") and e1["valid"] is True and e1["error"] is None and e1["shared"] is False
+assert all(e["holds"] == 0 and e["holds_expires"] is None for e in d)   # TTL 0 suite default: no hold is ever live outside the holds block
 bd = [e for e in d if e["name"] == "bad"][0]
 assert bd["valid"] is False and bd["error"] and bd["gpu"] is None
 assert [e for e in d if e["name"] == "n1"][0]["gpu"] is None
@@ -241,10 +243,14 @@ rm -rf "$T/ai/f1"
 t ok "start proceeds once the holder is gone" ./svcctl up e2
 
 # sweep honesty under the daemon's rough edges: stderr warning, relative root, operator's path form (symlinked root)
-# target s2 (shared, already running): starts clean and the sweep is guaranteed active (GPUS non-empty)
+# target s2 (shared) is reset to STOPPED before each case: an already-running target would take the up short-circuit
+# (hold only, no compose) and the sweep would never run; stopped+GPUS non-empty keeps the sweep genuinely active.
+echo '[{"State":"exited"}]' >"$T/ai/s2/ps.json"
 t ok "docker stderr warning with no container IDs is not a holder" env SVCCTL_FAKE_PS_WARN=1 ./svcctl up s2
+echo '[{"State":"exited"}]' >"$T/ai/s2/ps.json"
 t ok "relative SVCCTL_ROOT still matches absolute working_dir labels" env SVCCTL_ROOT="$(realpath --relative-to="$PWD" "$T/ai")" ./svcctl up s2
 ln -s "$T/ai" "$T/lai"
+echo '[{"State":"exited"}]' >"$T/ai/s2/ps.json"
 t ok "symlinked SVCCTL_ROOT sweeps every path form" env SVCCTL_ROOT="$T/lai" ./svcctl up s2
 log_has "sweep emitted the operator-form root path" "working_dir=$T/lai/"
 
@@ -259,6 +265,7 @@ rm -rf "$T/ai/jnk@name"
 
 # a no-GPU container in an unmanaged folder must NOT block (open_webui report): the daemon says what containers hold;
 # only a real overlap or an unnameable grant blocks, and a container we cannot inspect stays unverifiable (the jnk case above)
+echo '[{"State":"exited"}]' >"$T/ai/y2/ps.json"   # deterministic: y2 may be the race winner, and the sweep must actually run below
 mkdir -p "$T/ai/open_webui" "$T/ai/proxyng" "$T/ai/proxygpu"
 touch "$T/ai/open_webui/docker-compose.yml" "$T/ai/proxyng/docker-compose.yml" "$T/ai/proxygpu/docker-compose.yml"
 echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/open_webui/config.json"
@@ -266,6 +273,7 @@ echo '{"services":{"app":{"labels":{"svcctl.exclude":"true"}}}}' >"$T/ai/proxyng
 cp "$T/ai/proxyng/config.json" "$T/ai/proxygpu/config.json"
 for h in open_webui proxyng proxygpu; do echo '[{"State":"running"}]' >"$T/ai/$h/ps.json"; echo '{"HostConfig":{"DeviceRequests":null,"Devices":[]},"Config":{"Env":["PATH=/usr/bin"]}}' >"$T/ai/$h/inspect.json"; done
 t ok "no-GPU containers in underscore-named and excluded folders do not block" ./svcctl up y2
+echo '[{"State":"exited"}]' >"$T/ai/y2/ps.json"   # the sweep must actually run below: up on a RUNNING y2 short-circuits (hold only, no compose)
 echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"DeviceIDs":null,"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"
 t no "excluded folder holding a count:all GPU container blocks" ./svcctl up y2
 out_has "count-grant refusal names the container GPU truth" "proxygpu(unspecified-gpu)"
@@ -273,6 +281,96 @@ echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":
 t no "excluded folder holding the same GPU blocks" ./svcctl up y2
 out_has "conflict refusal names the container GPU truth" "proxygpu(gpu-conflict)"
 rm -rf "$T/ai/open_webui" "$T/ai/proxyng" "$T/ai/proxygpu"
+
+# ---- holds: acquire/renew/release lifecycle, TTL, max-age, down refusal, force-down, no-recreate, rollback, corruption
+svc h1 "$U2"
+echo '[{"State":"exited"}]' >"$T/ai/y1/ps.json"; echo '[{"State":"exited"}]' >"$T/ai/y2/ps.json"   # free U2: a running race-winner would block h1 for GPU reasons, not holds reasons
+t no "renew with a malformed hold id is rejected" ./svcctl renew h1 'x;rm -f /nonexistent'
+log_lacks "malformed hold id never started anything" "h1 compose up"
+log_lacks "malformed hold id never stopped anything" "h1 compose stop"
+t no "release with a malformed hold id is rejected" ./svcctl release h1 'A'
+hid="$(env SVCCTL_HOLD_TTL=3600 ./svcctl up h1 | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"
+[ -n "$hid" ] || { bad=1; echo "FAIL: up did not print a parseable hold id"; }
+t ok "renew own hold" env SVCCTL_HOLD_TTL=3600 ./svcctl renew h1 "$hid"   # TTL 0 here would demote the hold on renew (by design of the knob): dial the same TTL as at acquire
+t no "renew unknown hold refuses" ./svcctl renew h1 0000000000000000
+out_has "unknown-hold refusal says acquire again" "svcctl up h1 to acquire"
+t no "down refuses while a hold is live" ./svcctl down h1
+out_has "down refusal names the override path" "force-down"
+log_lacks "refused down never touched docker" "h1 compose stop"
+hid2="$(env SVCCTL_HOLD_TTL=3600 ./svcctl up h1 | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"   # second holder joins; compose must NOT re-run (recreate would cut off the first)
+if [ -z "$hid2" ] || [ "$hid2" = "$hid" ]; then bad=1; echo "FAIL: second hold missing or not distinct"; fi
+c="$(grep -c "^h1 compose up" "$T/log")"; [ "$c" -eq 1 ] || { bad=1; echo "FAIL: up -d ran $c times for one service (running short-circuit broken)"; }
+t ok "release first hold" ./svcctl release h1 "$hid"
+t no "down still refuses while second hold lives" ./svcctl down h1
+t ok "force-down pierces holds" ./svcctl force-down h1
+log_has "force-down used stop" "h1 compose stop"
+t ok "down after force-down: holds were cleared" ./svcctl down h1
+env SVCCTL_HOLD_TTL=1 ./svcctl up h1 >/dev/null
+sleep 2
+t ok "expired hold does not block down" ./svcctl down h1
+hid3="$(env SVCCTL_HOLD_TTL=3600 ./svcctl up h1 | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"
+t no "renew past max age refuses" env SVCCTL_HOLD_MAX_AGE=-1 ./svcctl renew h1 "$hid3"
+out_has "max-age refusal tells the holder to re-acquire" "max age"
+t ok "release after max-age refusal" ./svcctl release h1 "$hid3"
+# expiry equality, deterministic via the clock hook: e == NOW is EXPIRED (e > now), never live; one tick earlier is alive
+env SVCCTL_NOW=1000 SVCCTL_HOLD_TTL=60 ./svcctl up h1 >/dev/null
+echo '{"deadbeefdeadbeef":{"a":1000,"e":1060}}' >"$T/holds/h1.json"
+t no "hold one tick before expiry still blocks down" env SVCCTL_NOW=1059 ./svcctl down h1
+echo '{"deadbeefdeadbeef":{"a":1000,"e":1060}}' >"$T/holds/h1.json"
+t ok "hold at exactly its expiry is expired (down passes)" env SVCCTL_NOW=1060 ./svcctl down h1   # e==NOW is not live: pins the > against >=
+rm -f "$T/holds/h1.json"
+svc h2 none   # GPU-free fixture: the rollback tests must fail on compose, not on h1 holding U2
+t no "failed compose up fails visibly" env SVCCTL_FAKE_UP_FAIL=1 ./svcctl up h2
+out_has "failed up says the hold was rolled back" "hold was released"
+t ok "failed up left no live hold (down is free)" ./svcctl down h2
+env SVCCTL_HOLD_TTL=3600 ./svcctl up h2 >/dev/null
+echo 'garbage' >"$T/holds/h2.json"
+t no "corrupt holds file blocks down (fail closed)" ./svcctl down h2
+out_has "corrupt refusal names the override path" "force-down"
+rm "$T/holds/h2.json"
+t ok "down works once the corrupt file is removed" ./svcctl down h2
+# the hold line prints BEFORE compose starts on the cold path: it is stdout's first line even mid-pull, so an
+# OliveTin-killed start still shows the id in the action log (a stranded live hold could otherwise never be released)
+env SVCCTL_HOLD_TTL=3600 ./svcctl up h2 >"$T/out" 2>/dev/null
+head -n1 "$T/out" | grep -qE '^hold [0-9a-f]{16}$' || { bad=1; echo "FAIL: cold up did not print the hold line first"; }
+# a TYPE-corrupt ledger (string epochs) must fail CLOSED like a broken one: never silently pruned to "no holds"
+echo '{"aabbccddeeff0011":{"a":1700000000,"e":"99999999999"}}' >"$T/holds/h2.json"
+t no "type-corrupt holds file blocks down" ./svcctl down h2
+out_has "type-corrupt refusal names the override" "force-down"
+t no "type-corrupt holds file blocks renew" ./svcctl renew h2 aabbccddeeff0011
+t ok "list --json survives a type-corrupt file" ./svcctl list --json
+python3 -I - "$T/out" <<'PY' || { bad=1; echo "FAIL: type-corrupt holds not reported as -1"; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [e for e in d if e["name"] == "h2"][0]["holds"] == -1
+PY
+t ok "force-down replaces even a corrupt holds file (self-heal)" ./svcctl force-down h2
+t ok "service is usable again after the self-heal" ./svcctl down h2
+# release is honest: an id not in the ledger is a failure, not a happy no-op
+t no "release of an unknown hold fails visibly" ./svcctl release h2 0000000000000000
+out_has "unknown release refusal tells the truth" "not yours to release"
+# arity gate: renew/release reject missing and extra words exactly like up/down do
+t no "renew with a missing hold id is rejected" ./svcctl renew h2
+t no "renew with an extra word is rejected" ./svcctl renew h2 0000000000000000 junk
+t no "release with a missing hold id is rejected" ./svcctl release h2
+t no "release with an extra word is rejected" ./svcctl release h2 0000000000000000 junk
+# refresh prunes holds of folders that no longer exist: a deleted service must not haunt its name successor
+env SVCCTL_HOLD_TTL=3600 ./svcctl up h2 >/dev/null
+rm -rf "$T/ai/h2"
+t ok "refresh prunes holds of deleted folders" ./svcctl refresh
+[ -e "$T/holds/h2.json" ] && { bad=1; echo "FAIL: refresh left an orphan holds file"; }
+env SVCCTL_HOLD_TTL=3600 ./svcctl up h1 >/dev/null
+t ok "list --json carries live holds" ./svcctl list --json
+python3 -I - "$T/out" <<'PY' || { bad=1; echo "FAIL: list --json holds fields wrong"; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+h1 = [e for e in d if e["name"] == "h1"][0]
+assert h1["holds"] == 1 and isinstance(h1["holds_expires"], int) and h1["holds_expires"] > 0
+assert [e for e in d if e["name"] == "e1"][0]["holds"] == 0
+PY
+t ok "list text annotates the held service" ./svcctl list
+out_has "text list shows holds=1 for h1" "h1" 
+grep -E "^h1 .*holds=1" "$T/out" || { bad=1; echo "FAIL: text list missing holds=1 annotation"; }
 
 # selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
 mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"

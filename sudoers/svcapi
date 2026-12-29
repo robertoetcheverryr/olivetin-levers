@@ -1,4 +1,7 @@
 # Wildcards also match extra words, so the guard is svcctl's own name validation, not this file.
+# Hold-id shape is validated by svcctl itself before anything reaches docker (OliveTin 3000.24.1 cannot validate arguments).
+# svc_force_down is reachable from the API only through the operators usergroup ACL; this sudoers rule grants the
+# Unix identity (svcapi = the OliveTin process), which the action-level ACL is what narrows per API user.
 Defaults:svcapi !requiretty
 Defaults:svcapi env_reset,secure_path=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
@@ -8,3 +11,6 @@ svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl status
 svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl status *
 svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl up *
 svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl down *
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl renew *
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl release *
+svcapi ALL=(root) NOPASSWD: /srv/tools/svcctl force-down *

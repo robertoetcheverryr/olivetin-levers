@@ -48,15 +48,18 @@ A UUID string sitting only in labels, unrelated environment variables, or non-nv
 
 `svcctl up X` refuses (non-zero exit, naming the blockers) if a running service shares a GPU UUID with X and they are not
 both shared. Running means compose state `running` or `restarting`. Nothing is stopped for you. `down` is
-`docker compose stop`, never `down`. Starts take a single system lock (`/run/lock/svcctl.lock`) from the exclusivity check
-through `up -d`, so two simultaneous starts of one GPU can never both pass; `down` deliberately takes no lock so it is never
-blocked behind a long image pull. When the target requests GPUs, folders the service model cannot vouch for — unreadable ones, `INVALID`/flagged ones, folders excluded after start, and folders whose *name* svcctl would refuse to manage — are additionally asked for containers directly (`docker ps` filtered by Compose's `com.docker.compose.project.working_dir` label, so a `name:` override cannot hide a holder; every absolute path form of the service root is queried, so a symlinked or relative root does not blind the sweep; `running`, `restarting` and `paused` all count), and each container is then inspected (`docker inspect`) for the GPUs it ACTUALLY holds: no GPU means no block even in an unreadable or oddly-named folder, while a real overlap blocks as `<name>(gpu-conflict)` and a container holding a grant no UUID names blocks as `<name>(unspecified-gpu)`. If a query itself fails, `up` refuses rather than reading "no output" as "nothing running"; a container whose GPU truth cannot be read blocks as `<name>(unverifiable)` — unprovable still fails closed.
+`docker compose stop`, never `down`. Every state decision is taken under a single system lock (`/run/lock/svcctl.lock`):
+`up` holds it from the service's own state read through `up -d` (a second queued `up` re-reads the state under the lock,
+so two simultaneous starts of one service can never both compose — the late one sees it running and only adds a hold),
+and `down` holds it across its holds check through the stop — the same lock is what keeps an `up` from landing a hold
+mid-stop; a `down` queued behind an image pull waits for it, which is the point of that ordering. When the target requests GPUs, folders the service model cannot vouch for — unreadable ones, `INVALID`/flagged ones, folders excluded after start, and folders whose *name* svcctl would refuse to manage — are additionally asked for containers directly (`docker ps` filtered by Compose's `com.docker.compose.project.working_dir` label, so a `name:` override cannot hide a holder; every absolute path form of the service root is queried, so a symlinked or relative root does not blind the sweep; `running`, `restarting` and `paused` all count), and each container is then inspected (`docker inspect`) for the GPUs it ACTUALLY holds: no GPU means no block even in an unreadable or oddly-named folder, while a real overlap blocks as `<name>(gpu-conflict)` and a container holding a grant no UUID names blocks as `<name>(unspecified-gpu)`. If a query itself fails, `up` refuses rather than reading "no output" as "nothing running"; a container whose GPU truth cannot be read blocks as `<name>(unverifiable)` — unprovable still fails closed.
 
-One documented limit: the exclusivity check reads compose *files*, so a running service whose GPU fields you have just removed from its file is believed. Run `svcctl down <name>` before editing a service's GPU settings.
+One documented limit: the exclusivity check reads compose *files*, so a running service whose GPU fields you have just removed from its file is believed. Run `svcctl down <name>` before editing a service's GPU settings. And flipping `svcctl.exclude: true` on a RUNNING service hides it from every svcctl verb, `force-down` included — stop it with `docker compose stop` in its folder, then flip the label back or leave the stop to the human who made the edit.
 
 ## Commands
 
-`svcctl list` (bare `status` is the same), `status <name>`, `up <name>`, `down <name>`, `refresh`. `list --json` prints one JSON array (schema: `name`, `state`, `shared`, `gpu`, `valid`, `error`) for scripts and agents; plain `list` stays the human view.
+`svcctl list` (bare `status` is the same), `status <name>`, `up <name>`, `down <name>`, `renew <name> <hold>`, `release <name> <hold>`, `force-down <name>`, `refresh`. `list --json` prints one JSON array (schema: `name`, `state`, `shared`, `gpu`, `valid`, `error`, `holds`, `holds_expires`) for scripts and agents; plain `list` stays the human view (annotates `holds=N` when nonzero). In the JSON: `holds` is the live-hold count, `-1` when the holds file is unreadable — treat `-1` as *unknown and probably blocking*, never as zero; `holds_expires` is the epoch of the earliest expiry, `null` when there are no holds or they cannot be read.
+`renew`/`release` also require a hold id matching `^[0-9a-f]{16}$`; like the name gate it runs before anything touches docker.
 Name commands take exactly one name matching `^[A-Za-z0-9][A-Za-z0-9-]*$` that is a discovered, non-excluded folder; anything else is rejected.
 A folder whose compose file `docker compose config` cannot read (broken YAML, and docker's own error is shown) is listed `INVALID`
 with its error and refused by `up`; every other folder keeps working.
@@ -72,7 +75,7 @@ the state shown in OliveTin is as of the last refresh.
 
 ```bash
 git clone --branch v0.1.3 https://github.com/robertoetcheverryr/olivetin-levers.git
-cd olivetin-levers && printf '%s\n' "16844336ae77ca4048d8c2fe128cc420bc8082b37278c7f7aed53f037136c073  svcctl" "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  sudoers/svcapi" "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
+cd olivetin-levers && printf '%s\n' "ed32bc9d11075cce6b58da5093862b86bba13e0f511ca7d57372fa323d0f9394  svcctl" "4b6d9cf162e000e4dfc148cc49b6278207c35a59f9b9c0e3d6a7dbd849026ca8  sudoers/svcapi" "41e54808aa7b16221323f49b5c7ab0be673dfa66f807c79a8f9a40cd307a8c30  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
 ```
 
 Read `install.sh` first (about 40 lines). It asks for the operator password (not echoed) and generates the API keys on the host.
@@ -98,19 +101,19 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 3. svcctl:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/svcctl && echo "16844336ae77ca4048d8c2fe128cc420bc8082b37278c7f7aed53f037136c073  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/svcctl && echo "ed32bc9d11075cce6b58da5093862b86bba13e0f511ca7d57372fa323d0f9394  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
 ```
 
 4. sudoers (syntax-checked first):
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/sudoers/svcapi && echo "1219929a8de49051a12c7fdb74dd37777700b7675c1758bf591fc91107df0cfc  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/sudoers/svcapi && echo "4b6d9cf162e000e4dfc148cc49b6278207c35a59f9b9c0e3d6a7dbd849026ca8  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
 ```
 
 5. OliveTin config:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/olivetin/config.yaml && echo "6b2b37c8721b29f2039623e856e13463ac7c4cd31f00f77ade45e054b9aeb54f  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.3/olivetin/config.yaml && echo "41e54808aa7b16221323f49b5c7ab0be673dfa66f807c79a8f9a40cd307a8c30  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
 ```
 
 6. systemd drop-in (runs OliveTin as `svcapi`), the entities directory, and the service-root config (edit `/etc/svcctl.conf` to relocate):
@@ -151,15 +154,29 @@ Log in as `operator` in the browser, or call the API with an API key (`hermes` h
 
 ```bash
 curl -sS -X POST "http://HOST:1337/api/StartActionAndWait" \
-  -H "Authorization: Bearer YOUR_API_KEY" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer <the hermes key value from /etc/OliveTin/olivetin.env>" -H "Content-Type: application/json" \
   -d '{"actionId":"svc_up","arguments":[{"name":"service","value":"my-llm"}]}'
 ```
 
-Action ids: `list`, `svc_status`, `svc_up`, `svc_down` (the last three take `service`), plus `svc_refresh`. Success is `logEntry.exitCode == 0` (verified live against 3000.24.1: Bearer key runs as `hermes`; a missing key gets `permission_denied`). The `hermes` key value lives in `/etc/OliveTin/olivetin.env` (`root:svcapi` 640). For a machine-readable inventory without OliveTin, `sudo svcctl list --json` over SSH is one call. An agent skill is in [skills/hermes/SKILL.md](skills/hermes/SKILL.md).
+Action ids: `list`, `svc_status`, `svc_up`, `svc_down` (the last three take `service`), `svc_renew`/`svc_release` (take `service` and `hold`), plus `svc_refresh`. Success is `logEntry.exitCode == 0` (verified live against 3000.24.1: Bearer key runs as `hermes`; a missing key gets `permission_denied`). The `hermes` key value lives in `/etc/OliveTin/olivetin.env` (`root:svcapi` 640). For a machine-readable inventory without OliveTin, `sudo svcctl list --json` over SSH is one call. An agent skill is in [skills/hermes/SKILL.md](skills/hermes/SKILL.md).
+
+The web UI exists only as the login for the operator's force-stop: action **results do not render usefully there**. Read state through the API or `svcctl list --json` on the host; this repo's OliveTin is an API surface, not a dashboard.
+
+## Holds (agent coordination)
+
+Every `up` returns a hold — a lease that protects a service from *other agents*, never from humans. The loop:
+
+1. `svcctl up NAME` (or `svc_up`): if stopped, starts it and reserves the hold **before** the compose call (a failed start removes that hold again); if already running, adds the hold and touches nothing — `docker compose up -d` is never run over a live container, because after a config edit it can recreate it and cut off every current holder. The hold line prints right after the reserve, before compose starts: `hold <16hex>` is the first stdout line (in the API response, the first line of `logEntry.output`), and even a start OliveTin kills mid-pull shows its id in the action log.
+2. **Renew before every round of calls** to the service (`svc_renew NAME HOLD`): renewal is triggered by usage, never by watching a clock. TTL (default 1800s) is crash insurance, not a schedule.
+3. `svc_renew` past `SVCCTL_HOLD_MAX_AGE` (default 6h since acquisition) refuses: long work releases and re-acquires, so continued residency is a decision, not an accident. A hold can never *outlive* the max age — renewals stop being able to push the expiry past it — so around the 6h mark an idle hold simply expires first and its `renew` fails with "unknown or expired": either way the answer is re-acquire, never extend.
+4. Done: `svc_release NAME HOLD`. Releasing stops nothing — the service stays up warm; nothing should ever be brought down except to free its GPU for something else. Releasing an id that is not in the ledger (typo, expired) fails visibly; it never reports a silent success.
+5. `down NAME` refuses while ANY unexpired hold exists, naming the count and when the earliest one expires (later holders can renew past that; the waiting agent retries after it). `svcctl force-down NAME` / the `svc_force_down` action pierces holds, clears them (replacing even an unreadable holds file), and is restricted to the operators usergroup by ACL — the agents key cannot force past another agent's work. Multiple holds per service coexist (one per conversation); one holder releasing never disturbs the others.
+
+Holds are coordination for well-behaved clients, nothing more: humans with shell access, and anything using docker directly, bypass them by design; the GPU exclusivity sweep (which reads daemon truth) remains the hard boundary, so a human container started outside svcctl still refuses agent starts. The ledger says nothing about the container either: a human `docker stop` of a held service leaves the holds file untouched, so `renew` keeps succeeding against a stopped service — when the service itself stops answering, treat your hold as spent (release it if the id still lives) and re-acquire after the next `up`. Holds live in `/run/svcctl/holds/` and die with a reboot while restart-policy containers come back unheld — a failed `renew` therefore means "acquire again", never "assume it is still mine"; `svcctl refresh` also prunes hold files of folders that no longer exist, so a deleted service never haunts its name successor. Agents that sequence several services should do it with as few GPU swaps as possible, and when free to choose, end on the one most likely to be reused.
 
 ## Security notes
 
-OliveTin runs as `svcapi` and can only run `/srv/tools/svcctl` through sudo. The sudoers wildcards are safe because:
+OliveTin runs as `svcapi` and can only run `/srv/tools/svcctl` through sudo. Per-user action reach is enforced by ACLs: `authRequireGuestsToLogin: true` forces OliveTin's default permissions to deny, so an action runs only for usergroups named in an ACL listed on that action; `svc_force_down` lists only the operators ACL, which is what keeps the agents key from forcing past holds. The sudoers wildcards are safe because:
 svcctl accepts exactly one validated name that must be a discovered folder and rejects everything else before docker is touched;
 OliveTin runs it from an argv list (no shell) with the name taken from an entity dropdown it validates; and `/srv/tools` is
 root-owned, so `svcapi` cannot replace the script. The service root (default `/srv/ai`) must stay root-writable only, since compose runs as root there.

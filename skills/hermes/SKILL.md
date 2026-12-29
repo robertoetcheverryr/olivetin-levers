@@ -10,13 +10,25 @@ Read `logEntry.output` and `logEntry.exitCode`. Non-zero means failed or refused
 
 | actionId | arguments | effect |
 |---|---|---|
-| `list` | none | services with state, shared flag, GPU, warnings |
+| `list` | none | services with state, shared flag, GPU, live hold count/expiry, warnings |
 | `svc_status` | `service` | one service |
-| `svc_up` | `service` | start it; refused (naming the blocker) if a running service holds the same GPU |
-| `svc_down` | `service` | stop it (`docker compose stop`) |
+| `svc_up` | `service` | acquire: starts if stopped, then (or if already running, only) adds a hold; returns `hold <id>` as the first line of `logEntry.output`; refused (naming blockers) if a running service holds the same GPU |
+| `svc_renew` | `service`, `hold` | extend your hold |
+| `svc_release` | `service`, `hold` | remove your hold; stops nothing |
+| `svc_down` | `service` | stop it; refused while any live hold exists |
 | `svc_refresh` | none | rescan folders and rewrite the entity dropdowns |
 
-Nothing is stopped for you. If `svc_up` is refused, tell the user, and call `svc_down` on the blocker only if they agree. Use `list` first.
+The acquire/renew/release loop — this is the whole etiquette:
+
+1. `svc_up SERVICE` → first line of `logEntry.output` is `hold <16hex>`; remember it.
+2. `svc_renew SERVICE HOLD` **before every round of calls** you make to the service. Renewal follows usage, never a clock: a batch of inferences is a round, a long thinking stretch is not.
+3. Finished: `svc_release SERVICE HOLD`. The service stays up warm — releasing never stops anything, and nothing gets brought down except to free its GPU for something else you actually need.
+4. `svc_down` refuses while other conversations hold the service. The refusal names how many and when the earliest one expires (later holders can renew past that): wait, ask the user, or if a holder crashed, let the user force-stop (that power is theirs alone).
+5. A `renew` that fails (expired/unknown) means you no longer hold it — `svc_up` again to re-acquire; never assume residency. A hold can never outlive ~6h: renewals stop pushing its expiry past that, and an idle hold expires first — either way, re-acquire deliberately. And a succeeding `renew` proves the hold lives, not the service: if the model stops answering, someone stopped it — treat your hold as spent, and re-acquire once it is back.
+6. If `svc_up` is refused on a GPU conflict, tell the user which service blocks and what it costs to stop it; call `svc_down` on the blocker only if they agree or you hold it yourself (release first).
+7. Sequing several services: pick an order with as few GPU swaps as possible, and when free to choose, end on the one most likely to be reused.
+
+Nothing is ever stopped for you, and a human's own containers outrank all of this: a folder started outside svcctl simply appears as a running blocker.
 
 ```bash
 curl -sS -X POST "$OLIVETIN_URL/api/StartActionAndWait" \
@@ -24,4 +36,4 @@ curl -sS -X POST "$OLIVETIN_URL/api/StartActionAndWait" \
   -d '{"actionId":"svc_up","arguments":[{"name":"service","value":"SERVICE_NAME"}]}'
 ```
 
-For `list` the body is `{"actionId":"list"}`; for `svc_status` and `svc_down` use the same body as above with that actionId.
+For `list` the body is `{"actionId":"list"}`; for `svc_status`/`svc_down` use the same body with that actionId; for `svc_renew`/`svc_release` add `{"name":"hold","value":"HOLD_ID"}` to the arguments list.

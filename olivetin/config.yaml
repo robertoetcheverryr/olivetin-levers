@@ -3,6 +3,10 @@
 # actions (killed at the set value, not the 3s default), and the /api/StartActionAndWait {"actionId":...} body.
 # Still UNVERIFIED live: the entity dropdown (argument and entity are both called "service"), and OliveTin
 # reloading the entities file after svcctl renames over it.
+# ACL shape source-verified against 3000.24.1: authRequireGuestsToLogin forces defaultPermissions to false
+# (sanitize.go), and permissions only ever come from an ACL whose name is listed under the action's `acls:`
+# and matches the user's usergroup. An action with no matching ACL is DENIED - that is how svc_force_down
+# stays out of reach of the agents key without any deny-rule primitive (this version has none).
 authRequireGuestsToLogin: true
 authLocalUsers:
   enabled: true
@@ -18,8 +22,10 @@ authLocalUsers:
 accessControlLists:
   - name: users
     matchUsergroups: [agents, operators]
-    addToEveryAction: true
     permissions: {view: true, exec: true, logs: true}   # StartActionAndWait needs logs
+  - name: panic                                     # svc_force_down is the only action with this ACL
+    matchUsergroups: [operators]
+    permissions: {view: true, exec: true, logs: true}
   - name: system
     matchUsergroups: [system]
     addToEveryAction: true
@@ -32,11 +38,13 @@ entities:
 actions:
   - title: List services
     id: list
+    acls: [users]
     exec: [sudo, /srv/tools/svcctl, list]
     timeout: 60
 
   - title: Service status
     id: svc_status
+    acls: [users]
     exec: [sudo, /srv/tools/svcctl, status, "{{ service }}"]
     timeout: 60
     arguments:
@@ -49,6 +57,7 @@ actions:
 
   - title: Start service
     id: svc_up
+    acls: [users]
     exec: [sudo, /srv/tools/svcctl, up, "{{ service }}"]
     timeout: 3600   # cold image pulls must never be cut off (live-verified: kill happens at the timeout exactly)
     arguments:
@@ -59,9 +68,57 @@ actions:
           - value: "{{ service.name }}"
             title: "{{ service.name }}"
 
+  - title: Renew hold
+    id: svc_renew
+    acls: [users]
+    exec: [sudo, /srv/tools/svcctl, renew, "{{ service }}", "{{ hold }}"]
+    timeout: 30
+    arguments:
+      - name: service
+        title: Service
+        entity: service
+        choices:
+          - value: "{{ service.name }}"
+            title: "{{ service.name }}"
+      - name: hold
+        title: Hold id
+        description: "16 lowercase hex from the svc_up response (logEntry.output, first line: 'hold <id>')"
+        rejectNull: true
+
+  - title: Release hold
+    id: svc_release
+    acls: [users]
+    exec: [sudo, /srv/tools/svcctl, release, "{{ service }}", "{{ hold }}"]
+    timeout: 30
+    arguments:
+      - name: service
+        title: Service
+        entity: service
+        choices:
+          - value: "{{ service.name }}"
+            title: "{{ service.name }}"
+      - name: hold
+        title: Hold id
+        description: "16 lowercase hex from the svc_up response; releasing stops nothing"
+        rejectNull: true
+
   - title: Stop service
     id: svc_down
+    acls: [users]
     exec: [sudo, /srv/tools/svcctl, down, "{{ service }}"]
+    timeout: 300
+    arguments:
+      - name: service
+        title: Service
+        entity: service
+        choices:
+          - value: "{{ service.name }}"
+            title: "{{ service.name }}"
+
+  - title: Force stop (holds ignored)
+    id: svc_force_down
+    acls: [panic]   # operators usergroup only: agents key cannot force past another agent's hold
+    exec: [sudo, /srv/tools/svcctl, force-down, "{{ service }}"]
     timeout: 300
     arguments:
       - name: service
@@ -73,11 +130,13 @@ actions:
 
   - title: Refresh services
     id: svc_refresh
+    acls: [users]
     exec: [sudo, /srv/tools/svcctl, refresh]
     timeout: 60
 
   - title: Refresh services at startup
     id: svc_refresh_startup
+    acls: [users]
     hidden: true
     execOnStartup: true
     exec: [sudo, /srv/tools/svcctl, refresh]
