@@ -187,16 +187,24 @@ Secrets live only in `/etc/OliveTin/olivetin.env` (`root:svcapi` 640). OliveTin'
 `bash tests/check.sh` is the offline self-check: a fake docker and nvidia-smi, no root, Docker or GPU needed.
 CI (badge above) runs on every push and pull request: `shellcheck`, `bash -n`, and a `visudo -cf` check of the
 sudoers file, the self-check in Debian 13 and Ubuntu 24.04 containers as root and as an unprivileged user, an
-end-to-end pass against real Docker Compose v2 (start, state, refresh, stop; every pinned and unpinned GPU
+end-to-end pass against real Docker Compose v2 on a GPU-less runner (start, state, refresh, stop; every pinned and unpinned GPU
 shape parsed from real `compose config` output; two services pinned to one UUID proven unable to both start; the fail-closed
 docker query proven to refuse; a broken compose folder surfacing as `INVALID` without touching the others), and a gate that pairs each of the four installed files' current sha256 with
 the name it is pinned under in the commands above (the OliveTin package sha256 is pinned in the README but only
 its release URL is checked to exist). All actions and images CI uses are pinned to commit SHAs and digests.
 
+Tested locally with real hardware, and with the GPU faked on GitHub CI: `tests/ci_battery.sh` is the battery that runs
+the whole CI gate set against a real Docker daemon on a local GPU test server — with a `nvidia-smi` shim so the
+CI-parity gate reproduces the runner's GPU-less view byte for byte, plus one gate with the shim off that asserts
+the real-GPU truth only a GPU host can give: real `nvidia-smi` UUID resolution, the single-GPU `gpus: all`
+exception resolving to the actual UUID, a started container's injected-device claim read back from `docker
+inspect`, and two services proven unable to both hold that same real GPU. The corresponding GitHub CI step is an
+explicit skip (the runner has no GPU); the fake in CI is visible, never silent.
+
 ## Known unverified
 
-Not covered by CI: the real `nvidia-smi` and the NVIDIA container runtime (the self-check fakes them and the
-end-to-end job never starts a GPU container); `install.sh` end to end (needs systemd, which GitHub runners do
-not provide); the live OliveTin items listed at the top of `config.yaml`.
+Not covered anywhere yet: `install.sh` end to end (needs systemd, which GitHub runners do
+not provide); the live OliveTin items listed at the top of `config.yaml`. Covered only by the local GPU battery,
+not by GitHub CI (runners carry no GPU): the real `nvidia-smi` and the NVIDIA container runtime.
 
 MIT licensed.

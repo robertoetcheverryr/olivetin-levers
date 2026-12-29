@@ -51,9 +51,12 @@ jobs:
         run: bash -n svcctl install.sh tests/check.sh
       - name: sudoers syntax check
         run: sudo visudo -cf sudoers/svcapi
-      - name: end-to-end against real Docker Compose v2
+      - name: end-to-end against real Docker Compose v2 (GPU-less runner semantics)
         run: |
           set -euo pipefail
+          # Honest scope: GitHub-hosted runners carry no GPU. This job proves parse, refusal and fail-closed
+          # semantics under a GPU-less host view (fake UUID; no nvidia-smi). The real nvidia-smi / NVIDIA-runtime
+          # pass runs locally on the GPU test server: tests/ci_battery.sh, gate "e2e: real GPU host (no shim)".
           getent group svcapi || sudo groupadd svcapi   # the refresh step chowns to this group as root (same as install.sh)
           BB=busybox@sha256:850f8d5ddea5167d5818f023fbbf809d9dcffc9d3c844e597e26b27b401ab7d5
           G=GPU-00000000-0000-0000-0000-000000000000   # fake UUID: only parse paths run on this GPU-less host; the one container that STARTS pins via NVIDIA_VISIBLE_DEVICES (plain, runner-safe)
@@ -127,6 +130,9 @@ jobs:
           if out6="$(./svcctl up gpu-want 2>&1)"; then echo "two services on one GPU UUID both started"; exit 1; fi
           grep -q "gpu-env" <<<"$out6" || { echo "exclusivity refusal did not name the holder:"; echo "$out6"; exit 1; }
           ./svcctl down gpu-env
+      - name: real-GPU host pass (needs a GPU — skipped here, runs in the local battery)
+        if: false   # GitHub-hosted runners have no GPU; tests/ci_battery.sh runs this pass on the local GPU test server. Visible skip by design, so the GPU-less assertions above can never read as real-GPU coverage.
+        run: exit 1   # unreachable sentinel; if this ever RUNS the condition broke — fail rather than silently pass
 
   readme-pins:
     runs-on: ubuntu-24.04
