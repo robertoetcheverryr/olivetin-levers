@@ -239,6 +239,7 @@ echo '[{"State":"running"}]' >"$T/ai/f1/ps.json"
 log_lacks "refused holder-check never ran compose up" "e2 compose up"
 mv "$T/ai/f1/config.json.bak" "$T/ai/f1/config.json"
 t no "readable running holder still blocks the same GPU" ./svcctl up e2
+out_has "refusal marks the in-lever holder as managed" "f1(managed — svcctl down f1)"
 rm -rf "$T/ai/f1"
 t ok "start proceeds once the holder is gone" ./svcctl up e2
 
@@ -280,6 +281,10 @@ out_has "count-grant refusal names the container GPU truth" "proxygpu(unspecifie
 echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":["gpu-22222222-2222-2222-2222-222222222222"],"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"   # lowercase daemon data: normalization applies here too
 t no "excluded folder holding the same GPU blocks" ./svcctl up y2
 out_has "conflict refusal names the container GPU truth" "proxygpu(gpu-conflict)"
+out_has "conflict refusal marks the excluded holder outside the levers with its folder" "proxygpu(gpu-conflict) [outside the levers — a human must stop it at $T/ai/proxygpu]"
+t ok "list runs while an out-of-levers GPU holder is present" ./svcctl list
+out_has "list footer names the out-of-levers holder and its folder" "proxygpu(holds $U2) at $T/ai/proxygpu"
+out_has "list footer names the class for the agent" "holders outside the levers"
 rm -rf "$T/ai/open_webui" "$T/ai/proxyng" "$T/ai/proxygpu"
 
 # ---- holds: acquire/renew/release lifecycle, TTL, max-age, down refusal, force-down, no-recreate, rollback, corruption

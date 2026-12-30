@@ -292,6 +292,42 @@ discover() {
   done
 }
 
+label_filters() {  # fills the caller's lab array with working_dir filters for every path form the daemon may have labeled this folder
+  local dirp rp
+  dirp="$ROOT/$1"
+  rp="$(realpath "$dirp" 2>/dev/null || printf '%s' "$dirp")"
+  lab=(--filter "label=com.docker.compose.project.working_dir=$dirp")
+  [[ "$rp" == "$dirp" ]] || lab+=(--filter "label=com.docker.compose.project.working_dir=$rp")
+  [[ "$ROOT_FORM" == "$ROOT" || "$ROOT_FORM" != /* ]] || lab+=(--filter "label=com.docker.compose.project.working_dir=$ROOT_FORM/$1")
+}
+
+# out_holder <folder>: the GPUs that folder's running containers ACTUALLY hold, from the DAEMON (containers by
+# working_dir label, then docker inspect) — never from the folder's files. Echoes: "" = no GPU held;
+# UNSPECIFIED = holds a GPU no UUID names; UNVERIFIABLE = inspect/parse failed (fails closed);
+# otherwise comma-joined held UUIDs. rc 1 + "QUERY-FAILED|<docker line>" = the docker query itself failed.
+out_holder() {
+  local y="$1" id q hres held="" errf msg
+  local -a lab
+  errf="$(mktemp)"
+  label_filters "$y"
+  if ! q="$(docker ps -q --filter status=running --filter status=restarting --filter status=paused "${lab[@]}" 2>"$errf")"; then
+    msg="$(head -n1 "$errf")"; rm -f "$errf"
+    printf 'QUERY-FAILED|%s\n' "${msg:-docker exited with no message}"
+    return 1
+  fi
+  rm -f "$errf"
+  for id in $q; do
+    if ! hres="$(docker inspect "$id" 2>/dev/null | python3 -I -c "$PY_INSPECT" 2>/dev/null)" || [[ -z "$hres" ]]; then
+      printf 'UNVERIFIABLE\n'; return 0
+    fi
+    if [[ "${hres%%|*}" == true ]]; then
+      printf 'UNSPECIFIED\n'; return 0   # container holds a GPU no UUID names
+    fi
+    [[ -n "${hres#*|}" ]] && held="${held:+$held,}${hres#*|}"
+  done
+  printf '%s\n' "$held"
+}
+
 # state <name>: sets ST to running or stopped
 state() {
   local out
@@ -328,6 +364,18 @@ cmd_list() {
   discover
   if [[ "${JSON:-}" != 1 ]]; then
     for n in "${NAMES[@]}"; do line "$n"; done
+    # The rows above only ever show what the levers can name. Holders they cannot name (excluded folders,
+    # junk-named folders, compose-less folders) whose running containers actually hold a GPU get one trailing
+    # line — an agent must never discover a blocker only by being refused.
+    local y held foot=""
+    for y in "$ROOT"/*/; do
+      y="${y%/}"; y="${y##*/}"
+      case " ${NAMES[*]-} " in *" $y "*) continue ;; esac   # managed folders already have their rows
+      held="$(out_holder "$y")" || { foot+=" ${y}[unverifiable]"; continue; }
+      [[ -n "$held" ]] || continue
+      foot+=" ${y}(holds $held) at $ROOT/$y"
+    done
+    [[ -z "$foot" ]] || printf 'holders outside the levers — a human must stop them, at these folders:%s\n' "$foot"
     return
   fi
   # --json: schema-stable machine output. Records are US(0x1f)-separated so error
@@ -386,7 +434,7 @@ cmd_up() {
     overlap "${GPUS[$x]}" "${GPUS[$y]}" || continue
     [[ "${SHARED[$x]}" == true && "${SHARED[$y]}" == true ]] && continue
     state "$y"
-    [[ "$ST" == running ]] && blockers+=" $y"
+    [[ "$ST" == running ]] && blockers+=" $y(managed — svcctl down $y)"
   done
   # Every GPU holder the service model cannot vouch for (unreadable compose, broken/flagged, excluded,
   # out-of-pattern name, no compose) is asked from the DAEMON, not the folder: containers by working_dir
@@ -394,9 +442,7 @@ cmd_up() {
   # blocks nothing even in an unreadable folder; a container with a real overlap or an unnameable grant
   # blocks. Only a failed inspect/parse stays unverifiable — and that still fails closed.
   if [[ -n "${GPUS[$x]}" ]]; then
-    local q dirp rp errf msg hres id
-    local -a lab
-    errf="$(mktemp)"   # docker's stderr goes here, never into q: a warning line must not read as a container ID
+    local held cls
     for y in "$ROOT"/*/; do
       y="${y%/}"; y="${y##*/}"
       [[ "$y" != "$x" ]] || continue
@@ -407,28 +453,20 @@ cmd_up() {
       # The daemon labels the path form it was given, so match every form: the root the operator wrote, the
       # canonical root, and the folder's own realpath (same-key filters OR).
       # paused/restarting count too: they hold or immediately reclaim VRAM (state() counts restarting as running).
-      dirp="$ROOT/$y"
-      rp="$(realpath "$dirp" 2>/dev/null || printf '%s' "$dirp")"
-      lab=(--filter "label=com.docker.compose.project.working_dir=$dirp")
-      [[ "$rp" == "$dirp" ]] || lab+=(--filter "label=com.docker.compose.project.working_dir=$rp")
-      [[ "$ROOT_FORM" == "$ROOT" || "$ROOT_FORM" != /* ]] || lab+=(--filter "label=com.docker.compose.project.working_dir=$ROOT_FORM/$y")   # the daemon only ever labels absolute paths
-      if ! q="$(docker ps -q --filter status=running --filter status=restarting --filter status=paused "${lab[@]}" 2>"$errf")"; then
-        msg="$(head -n1 "$errf")"; rm -f "$errf"
-        die "refusing to start $x: cannot query docker for $y: ${msg:-docker exited with no message}"
-      fi
-      for id in $q; do
-        if ! hres="$(docker inspect "$id" 2>/dev/null | python3 -I -c "$PY_INSPECT" 2>/dev/null)" || [[ -z "$hres" ]]; then
-          blockers+=" $y(unverifiable)"; break
-        elif [[ "${hres%%|*}" == true ]]; then
-          blockers+=" $y(unspecified-gpu)"; break   # container holds a GPU no UUID names
-        elif [[ -n "${hres#*|}" ]] && overlap "${hres#*|}" "${GPUS[$x]}"; then
-          blockers+=" $y(gpu-conflict)"; break
-        fi
-      done
+      held="$(out_holder "$y")" || die "refusing to start $x: cannot query docker for $y: ${held#QUERY-FAILED|}"
+      [[ -n "$held" ]] || continue
+      case " ${NAMES[*]-} " in
+        *" $y "*) cls=" (managed — svcctl down $y)" ;;
+        *)        cls=" [outside the levers — a human must stop it at $ROOT/$y]" ;;
+      esac
+      case "$held" in
+        UNSPECIFIED)  blockers+=" $y(unspecified-gpu)$cls" ;;
+        UNVERIFIABLE) blockers+=" $y(unverifiable)$cls" ;;
+        *) overlap "$held" "${GPUS[$x]}" && blockers+=" $y(gpu-conflict)$cls" ;;
+      esac
     done
-    rm -f "$errf"
   fi
-  [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers (down it with svcctl down <name> — if that refuses, its holder must release first; unmanaged containers: stop them directly)"
+  [[ -z "$blockers" ]] || die "refusing to start $x: GPU in use by running service(s):$blockers — down the managed holders with svcctl down (if that refuses, one of its holds must release first); holders marked outside the levers: a human must stop them at the named folder"
   # reserve the hold BEFORE the slow compose call: renew/release take only the holds lock and never wait on a pull.
   # The machine line prints right after the reserve, before compose starts: an up that OliveTin kills mid-pull
   # still shows its hold id in the action log, so the id is never stranded (and it stays the first stdout line).
