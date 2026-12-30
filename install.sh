@@ -30,6 +30,7 @@ dpkg -i "$tmp/ot.deb"   # does not start the service
 
 id svcapi >/dev/null 2>&1 || useradd --system --shell /usr/sbin/nologin svcapi
 install -D -o root -g root -m 755 svcctl /srv/tools/svcctl
+ln -sfn /srv/tools/svcctl /usr/local/bin/svcctl   # the runbook's "sudo svcctl ..." works off sudo's default PATH
 visudo -cf sudoers/svcapi
 install -o root -g root -m 440 sudoers/svcapi /etc/sudoers.d/svcapi
 # Operator-edited config.yaml survives re-runs; --regen-config (or a fresh install) overwrites.
