@@ -16,6 +16,14 @@ for flag in "$@"; do
 done
 tmp="$(mktemp -d)"; trap 'rm -rf "$tmp"' EXIT
 
+# Fail before touching anything (host00 lesson: a legacy hand-mangled /etc/svcctl.conf sourced under
+# set -e killed the installer mid-run, after dpkg and before the service was enabled).
+conf="${SVCCTL_CONF:-/etc/svcctl.conf}"   # the same knob svcctl reads: validate exactly what gets sourced
+if [[ -f "$conf" ]]; then
+  bad_conf="$(grep -nvE '^[[:space:]]*(#|[A-Za-z_][A-Za-z0-9_]*=|$)' "$conf" || true)"
+  [[ -z "$bad_conf" ]] || { echo "FATAL: $conf is not a comments-and-KEY=VALUE file; bad lines (number:content):" >&2; printf '%s\n' "$bad_conf" >&2; echo "       fix them or move the file aside - the installer recreates a clean one" >&2; exit 1; }
+fi
+
 curl -fsSL -o "$tmp/ot.deb" "https://github.com/OliveTin/OliveTin/releases/download/$VER/OliveTin_linux_amd64.deb"
 echo "$SHA  $tmp/ot.deb" | sha256sum -c - >/dev/null
 dpkg -i "$tmp/ot.deb"   # does not start the service
@@ -34,16 +42,16 @@ install -D -o root -g root -m 644 systemd/OliveTin.service.d/override.conf /etc/
 install -d -o root -g svcapi -m 750 /etc/OliveTin/entities
 
 # Operator-selectable service root (svcctl sources this; edit it to relocate /srv/ai). Never clobber operator edits.
-[[ -f /etc/svcctl.conf ]] || install -o root -g root -m 644 /dev/null /etc/svcctl.conf
-grep -q '^SVCCTL_ROOT=' /etc/svcctl.conf || echo 'SVCCTL_ROOT=/srv/ai' >>/etc/svcctl.conf
-# shellcheck source=/dev/null   # operator config file, not a shippable input
-. /etc/svcctl.conf
+[[ -f "$conf" ]] || install -o root -g root -m 644 /dev/null "$conf"
+grep -q '^SVCCTL_ROOT=' "$conf" || echo 'SVCCTL_ROOT=/srv/ai' >>"$conf"
+# shellcheck source=/dev/null   # operator config file, not a shippable input (validated above)
+. "$conf"
 install -d -o root -g root -m 755 "${SVCCTL_ROOT:-/srv/ai}"
 
 env_ok=false
 if [[ "$regen_secrets" != true && -f /etc/OliveTin/olivetin.env ]]; then
   env_ok=true
-  for v in OLIVETIN_HERMES_KEY OLIVETIN_OPERATOR_KEY OLIVETIN_OPERATOR_PASSWORD_HASH; do
+  for v in OLIVETIN_AGENT_KEY OLIVETIN_OPERATOR_KEY OLIVETIN_OPERATOR_PASSWORD_HASH; do
     grep -q "^$v=" /etc/OliveTin/olivetin.env || env_ok=false
   done
   [[ "$env_ok" == true ]] || echo "warning: existing /etc/OliveTin/olivetin.env is missing a required key; regenerating" >&2
@@ -61,7 +69,7 @@ if [[ "$env_ok" != true ]]; then
   hash="$(printf %s "$pw" | argon2 "$(openssl rand -base64 16)" -id -t 4 -m 16 -p 6 -l 32 -e)"
   # systemd EnvironmentFile keeps single quotes LITERAL and never expands $: values must be written UNQUOTED.
   # 0.1.2 shipped them quoted - the hash reached OliveTin wrapped in quotes and operator login never worked.
-  ( umask 077; printf "OLIVETIN_HERMES_KEY=%s\nOLIVETIN_OPERATOR_KEY=%s\nOLIVETIN_OPERATOR_PASSWORD_HASH=%s\n" \
+  ( umask 077; printf "OLIVETIN_AGENT_KEY=%s\nOLIVETIN_OPERATOR_KEY=%s\nOLIVETIN_OPERATOR_PASSWORD_HASH=%s\n" \
       "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$hash" >/etc/OliveTin/olivetin.env )
   chown root:svcapi /etc/OliveTin/olivetin.env; chmod 640 /etc/OliveTin/olivetin.env
   # Self-check: whatever the future writes here, a quote character in the file means a literal-quote login bug.

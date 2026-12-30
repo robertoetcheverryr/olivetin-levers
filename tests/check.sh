@@ -396,5 +396,14 @@ grep -qF q1 "$T/out" && { bad=1; echo "FAIL: caller env did not override conf"; 
 printf 'SVCCTL_ROOT="%s"\n' "$T/nothere" >"$T/svcctl.conf"
 t no "nonexistent conf root fails visibly" env -u SVCCTL_ROOT SVCCTL_CONF="$T/svcctl.conf" ./svcctl list
 out_has "missing root points at the conf file" "check SVCCTL_ROOT in"
+# install.sh must die on a poisoned operator conf BEFORE its first system mutation (its own conf path is
+# overridable through the same SVCCTL_CONF knob svcctl reads); guard skips unprivileged (install.sh root-check).
+t ok "installer refuses a poisoned svcctl.conf" bash -c '
+  [ "$(id -u)" -eq 0 ] || exit 0
+  printf "SVCCTL_ROOT=/x\ngpu: command not found\n" >"$T/poison.conf"
+  out="$(SVCCTL_CONF="$T/poison.conf" bash install.sh 2>&1)"; rc=$?
+  [ "$rc" -ne 0 ] || exit 1
+  grep -qF "poison.conf" <<<"$out"
+'
 
 if [[ $bad -eq 0 ]]; then echo "svcctl self-check: ok"; else echo "svcctl self-check: FAILED"; exit 1; fi

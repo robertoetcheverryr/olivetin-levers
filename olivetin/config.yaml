@@ -11,9 +11,9 @@ authRequireGuestsToLogin: true
 authLocalUsers:
   enabled: true
   users:
-    - username: hermes
+    - username: agent
       usergroup: agents
-      apiKey: "${{ OLIVETIN_HERMES_KEY }}"
+      apiKey: "${{ OLIVETIN_AGENT_KEY }}"
     - username: operator
       usergroup: operators
       password: "${{ OLIVETIN_OPERATOR_PASSWORD_HASH }}"
