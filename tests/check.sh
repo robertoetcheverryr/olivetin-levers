@@ -25,14 +25,20 @@ if [ "$1" = ps ]; then   # svcctl's container sweep; the fake speaks like a real
   done
   [ "$lab" -ge 1 ] || { echo "fake: sweep sent no working_dir label filter" >&2; exit 9; }
   for want in running restarting paused; do case " $req " in *" $want "*) ;; *) echo "fake: sweep is missing the $want status filter" >&2; exit 9 ;; esac; done
-  state=$(sed -n 's/.*"State":"\([^"]*\)".*/\1/p' "$d/ps.json" 2>/dev/null | head -n1)
-  [ -n "$state" ] && { case " $req " in *" $state "*) printf '%s\n' "$(printf '%s' "$d" | tr / %)-deadbeef" ;; esac; }
+  state_list=$(sed -n 's/.*"State":"\([^"]*\)".*/\1/p' "$d/ps.json" 2>/dev/null)
+  if [ -n "$state_list" ]; then
+    printf '%s\n' "$state_list" | { m=0; while read -r st; do
+      case " $req " in *" $st "*) m=$((m+1)); suf="deadbeef"; [ "$m" -gt 1 ] && suf="deadbeef$m"
+        printf '%s\n' "$(printf '%s' "$d" | tr / %)-$suf" ;; esac
+    done; }
+  fi
   exit 0
 fi
 if [ "$1" = inspect ]; then   # container GPU truth: the id carries the folder path (percent-encoded by ps above)
-  p="${2%-deadbeef}"; f="$(printf '%s' "$p" | tr % /)"
-  [ -r "$f/inspect.json" ] || exit 1
-  cat "$f/inspect.json"; exit 0
+  p="${2%-deadbeef*}"; s="${2##*-deadbeef}"; f="$(printf '%s' "$p" | tr % /)"
+  case "$s" in ""|1) j="$f/inspect.json";; *) j="$f/inspect$s.json";; esac
+  [ -r "$j" ] || exit 1
+  cat "$j"; exit 0
 fi
 case "$2" in
   config) cat "$PWD/config.json" ;;
@@ -232,6 +238,7 @@ svc f1 "$U0" running
 mv "$T/ai/f1/config.json" "$T/ai/f1/config.json.bak"
 t no "up refused while an unreadable running GPU holder exists" ./svcctl up e2
 out_has "refusal names the unverifiable holder" "f1(unverifiable)"
+out_has "broken in-lever holder carries the managed class after its reason" "f1(unverifiable) (managed — svcctl down f1)"
 echo '[{"State":"paused"}]' >"$T/ai/f1/ps.json"   # a paused container holds VRAM: dropping its status filter must bite here
 t no "a paused holder in the broken folder blocks too" ./svcctl up e2
 out_has "paused refusal names the unverifiable holder" "f1(unverifiable)"
@@ -239,7 +246,7 @@ echo '[{"State":"running"}]' >"$T/ai/f1/ps.json"
 log_lacks "refused holder-check never ran compose up" "e2 compose up"
 mv "$T/ai/f1/config.json.bak" "$T/ai/f1/config.json"
 t no "readable running holder still blocks the same GPU" ./svcctl up e2
-out_has "refusal marks the in-lever holder as managed" "f1(managed — svcctl down f1)"
+out_has "overlap-loop blocker names the reason then the managed class" "f1(gpu-conflict) (managed — svcctl down f1)"
 rm -rf "$T/ai/f1"
 t ok "start proceeds once the holder is gone" ./svcctl up e2
 
@@ -262,6 +269,18 @@ echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/jnk@name/config.json"
 echo '[{"State":"running"}]' >"$T/ai/jnk@name/ps.json"
 t no "out-of-pattern folder holding a running GPU container blocks the start" ./svcctl up y1
 out_has "junk-name holder refusal names it" "jnk@name(unverifiable)"
+out_has "junk-name refusal carries the outside class with the folder" "jnk@name(unverifiable) [outside the levers — a human must stop it at $T/ai/jnk@name]"
+t ok "list runs while the junk-name holder is present" ./svcctl list
+out_has "footer names an unreadable GPU truth in words" "jnk@name(GPU truth unreadable) at $T/ai/jnk@name"
+# V2 precedence: container 1 provably conflicts, container 2's inspect is unreadable — the actionable token wins
+mkdir -p "$T/ai/mix@hold"; touch "$T/ai/mix@hold/docker-compose.yml"
+echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/mix@hold/config.json"
+printf '{"State":"running"}\n{"State":"running"}\n' >"$T/ai/mix@hold/ps.json"
+echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":["gpu-11111111-1111-1111-1111-111111111111"],"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/mix@hold/inspect.json"
+svc p9 "GPU-11111111-1111-1111-1111-111111111111"   # targets the GPU mix@hold's first container really holds
+t no "a proven container conflict blocks despite a second unreadable container" ./svcctl up p9
+out_has "conflict beats unreadable truth in the reason token" "mix@hold(gpu-conflict) [outside the levers"
+rm -rf "$T/ai/mix@hold"
 rm -rf "$T/ai/jnk@name"
 
 # a no-GPU container in an unmanaged folder must NOT block (open_webui report): the daemon says what containers hold;
@@ -285,6 +304,11 @@ out_has "conflict refusal marks the excluded holder outside the levers with its 
 t ok "list runs while an out-of-levers GPU holder is present" ./svcctl list
 out_has "list footer names the out-of-levers holder and its folder" "proxygpu(holds $U2) at $T/ai/proxygpu"
 out_has "list footer names the class for the agent" "holders outside the levers"
+echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"DeviceIDs":null,"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"   # again count:all, but now the footer renders it in words
+t ok "list survives an unnameable GPU grant in a holder" ./svcctl list
+out_has "footer renders an unnameable grant in words" "proxygpu(holds a GPU no UUID names) at $T/ai/proxygpu"
+t ok "list marks a failed docker query without failing" env SVCCTL_FAKE_PS_FAIL=1 ./svcctl list
+out_has "footer marks the failed query with the daemon line and folder" "proxygpu(docker query failed: fake: cannot connect to the daemon) at $T/ai/proxygpu"
 rm -rf "$T/ai/open_webui" "$T/ai/proxyng" "$T/ai/proxygpu"
 
 # ---- holds: acquire/renew/release lifecycle, TTL, max-age, down refusal, force-down, no-recreate, rollback, corruption
