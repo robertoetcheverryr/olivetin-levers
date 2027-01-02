@@ -26,7 +26,9 @@ fi
 
 curl -fsSL -o "$tmp/ot.deb" "https://github.com/OliveTin/OliveTin/releases/download/$VER/OliveTin_linux_amd64.deb"
 echo "$SHA  $tmp/ot.deb" | sha256sum -c - >/dev/null
-dpkg -i "$tmp/ot.deb"   # does not start the service
+# confold: a conffile prompt answered Y once replaced /etc/OliveTin/config.yaml with the stock package
+# config mid-install. Never let dpkg touch the operator's config; the authLocalUsers guard below stays as backstop.
+DEBIAN_FRONTEND=noninteractive dpkg -i --force-confdef --force-confold "$tmp/ot.deb"   # does not start the service
 
 id svcapi >/dev/null 2>&1 || useradd --system --shell /usr/sbin/nologin svcapi
 install -D -o root -g root -m 755 svcctl /srv/tools/svcctl
