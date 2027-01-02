@@ -238,7 +238,7 @@ svc f1 "$U0" running
 mv "$T/ai/f1/config.json" "$T/ai/f1/config.json.bak"
 t no "up refused while an unreadable running GPU holder exists" ./svcctl up e2
 out_has "refusal names the unverifiable holder" "f1(unverifiable)"
-out_has "broken in-lever holder carries the managed class after its reason" "f1(unverifiable) (managed — svcctl down f1)"
+out_has "broken in-lever holder carries the managed class with hold state and verb" "f1(unverifiable) (managed — no live holds — svc_down f1)"
 echo '[{"State":"paused"}]' >"$T/ai/f1/ps.json"   # a paused container holds VRAM: dropping its status filter must bite here
 t no "a paused holder in the broken folder blocks too" ./svcctl up e2
 out_has "paused refusal names the unverifiable holder" "f1(unverifiable)"
@@ -246,7 +246,11 @@ echo '[{"State":"running"}]' >"$T/ai/f1/ps.json"
 log_lacks "refused holder-check never ran compose up" "e2 compose up"
 mv "$T/ai/f1/config.json.bak" "$T/ai/f1/config.json"
 t no "readable running holder still blocks the same GPU" ./svcctl up e2
-out_has "overlap-loop blocker names the reason then the managed class" "f1(gpu-conflict) (managed — svcctl down f1)"
+out_has "overlap-loop blocker names the reason then the managed class" "f1(gpu-conflict) (managed — no live holds — svc_down f1)"
+f1hid="$(env SVCCTL_HOLD_TTL=1800 ./svcctl up f1 | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"   # f1 is running: joining adds a hold
+t no "conflict with a held managed blocker still refuses" ./svcctl up e2
+out_has "held managed blocker names its hold state in the refusal" "f1(gpu-conflict) (managed — 1 live hold, expires in ~30 min — svc_down f1)"
+t ok "release the blocker's hold" ./svcctl release f1 "$f1hid"
 rm -rf "$T/ai/f1"
 t ok "start proceeds once the holder is gone" ./svcctl up e2
 
@@ -269,7 +273,7 @@ echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/jnk@name/config.json"
 echo '[{"State":"running"}]' >"$T/ai/jnk@name/ps.json"
 t no "out-of-pattern folder holding a running GPU container blocks the start" ./svcctl up y1
 out_has "junk-name holder refusal names it" "jnk@name(unverifiable)"
-out_has "junk-name refusal carries the outside class with the folder" "jnk@name(unverifiable) [outside the levers — a human must stop it at $T/ai/jnk@name]"
+out_has "junk-name refusal carries the outside class with the folder" "jnk@name(unverifiable) [not under the levers — ask the user; do not investigate or stop it yourself; folder $T/ai/jnk@name]"
 t ok "list runs while the junk-name holder is present" ./svcctl list
 out_has "footer names an unreadable GPU truth in words" "jnk@name(GPU truth unreadable) at $T/ai/jnk@name"
 # V2 precedence: container 1 provably conflicts, container 2's inspect is unreadable — the actionable token wins
@@ -279,7 +283,7 @@ printf '{"State":"running"}\n{"State":"running"}\n' >"$T/ai/mix@hold/ps.json"
 echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":["gpu-11111111-1111-1111-1111-111111111111"],"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/mix@hold/inspect.json"
 svc p9 "GPU-11111111-1111-1111-1111-111111111111"   # targets the GPU mix@hold's first container really holds
 t no "a proven container conflict blocks despite a second unreadable container" ./svcctl up p9
-out_has "conflict beats unreadable truth in the reason token" "mix@hold(gpu-conflict) [outside the levers"
+out_has "conflict beats unreadable truth in the reason token" "mix@hold(gpu-conflict) [not under the levers"
 rm -rf "$T/ai/mix@hold"
 rm -rf "$T/ai/jnk@name"
 
@@ -300,10 +304,10 @@ out_has "count-grant refusal names the container GPU truth" "proxygpu(unspecifie
 echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":["gpu-22222222-2222-2222-2222-222222222222"],"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"   # lowercase daemon data: normalization applies here too
 t no "excluded folder holding the same GPU blocks" ./svcctl up y2
 out_has "conflict refusal names the container GPU truth" "proxygpu(gpu-conflict)"
-out_has "conflict refusal marks the excluded holder outside the levers with its folder" "proxygpu(gpu-conflict) [outside the levers — a human must stop it at $T/ai/proxygpu]"
+out_has "conflict refusal marks the excluded holder outside the levers with its folder" "proxygpu(gpu-conflict) [not under the levers — ask the user; do not investigate or stop it yourself; folder $T/ai/proxygpu]"
 t ok "list runs while an out-of-levers GPU holder is present" ./svcctl list
 out_has "list footer names the out-of-levers holder and its folder" "proxygpu(holds $U2) at $T/ai/proxygpu"
-out_has "list footer names the class for the agent" "holders outside the levers"
+out_has "list footer names the class for the agent" "GPU holders not under the levers"
 echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"DeviceIDs":null,"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"   # again count:all, but now the footer renders it in words
 t ok "list survives an unnameable GPU grant in a holder" ./svcctl list
 out_has "footer renders an unnameable grant in words" "proxygpu(holds a GPU no UUID names) at $T/ai/proxygpu"
@@ -322,9 +326,9 @@ hid="$(env SVCCTL_HOLD_TTL=3600 ./svcctl up h1 | sed -n 's/^hold \([0-9a-f]\{16\
 [ -n "$hid" ] || { bad=1; echo "FAIL: up did not print a parseable hold id"; }
 t ok "renew own hold" env SVCCTL_HOLD_TTL=3600 ./svcctl renew h1 "$hid"   # TTL 0 here would demote the hold on renew (by design of the knob): dial the same TTL as at acquire
 t no "renew unknown hold refuses" ./svcctl renew h1 0000000000000000
-out_has "unknown-hold refusal says acquire again" "svcctl up h1 to acquire"
+out_has "unknown-hold refusal says acquire again" "svc_up h1 to acquire"
 t no "down refuses while a hold is live" ./svcctl down h1
-out_has "down refusal names the override path" "force-down"
+out_has "down refusal names the override verb" "svc_force_down"
 log_lacks "refused down never touched docker" "h1 compose stop"
 hid2="$(env SVCCTL_HOLD_TTL=3600 ./svcctl up h1 | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"   # second holder joins: compose re-runs ONLY with --no-recreate (revive dead containers, never recreate the running one mid-request)
 if [ -z "$hid2" ] || [ "$hid2" = "$hid" ]; then bad=1; echo "FAIL: second hold missing or not distinct"; fi
@@ -356,7 +360,7 @@ t ok "failed up left no live hold (down is free)" ./svcctl down h2
 env SVCCTL_HOLD_TTL=3600 ./svcctl up h2 >/dev/null
 echo 'garbage' >"$T/holds/h2.json"
 t no "corrupt holds file blocks down (fail closed)" ./svcctl down h2
-out_has "corrupt refusal names the override path" "force-down"
+out_has "corrupt refusal names the override verb" "svc_force_down"
 rm "$T/holds/h2.json"
 t ok "down works once the corrupt file is removed" ./svcctl down h2
 # the hold line prints BEFORE compose starts on the cold path: it is stdout's first line even mid-pull, so an
@@ -366,7 +370,7 @@ head -n1 "$T/out" | grep -qE '^hold [0-9a-f]{16}$' || { bad=1; echo "FAIL: cold 
 # a TYPE-corrupt ledger (string epochs) must fail CLOSED like a broken one: never silently pruned to "no holds"
 echo '{"aabbccddeeff0011":{"a":1700000000,"e":"99999999999"}}' >"$T/holds/h2.json"
 t no "type-corrupt holds file blocks down" ./svcctl down h2
-out_has "type-corrupt refusal names the override" "force-down"
+out_has "type-corrupt refusal names the override verb" "svc_force_down"
 t no "type-corrupt holds file blocks renew" ./svcctl renew h2 aabbccddeeff0011
 t ok "list --json survives a type-corrupt file" ./svcctl list --json
 python3 -I - "$T/out" <<'PY' || { bad=1; echo "FAIL: type-corrupt holds not reported as -1"; }
