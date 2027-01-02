@@ -22,7 +22,7 @@ from its official release, pinned by sha256.
 
 If any service of a compose file has the label, the whole folder does. See [examples/compose](examples/compose).
 
-**Upgrading from the `svcctl.exclude` label (installs before this release):** the polarity flipped. Add `svcctl.include: "true"` to every operational stack, mark running stacks a human owns with `svcctl.protected: "true"` instead of excluding them, then run `svc_refresh`. Until a folder opts in it is invisible to `list` and every verb — and `list` and `refresh` warn loudly when the service root holds compose folders but nothing opted in, so a half-migrated host fails loud, not silent.
+**Upgrading from the `svcctl.exclude` label (installs before this release):** the polarity flipped. Add `svcctl.include: "true"` to every operational stack, mark running stacks a human owns with `svcctl.protected: "true"` instead of excluding them, then run `svc_refresh`. `svcctl-labels.py` does the label work across the whole root. Fastest path is the interactive menu: `sudo python3 svcctl-labels.py /srv/ai menu` prints one row per folder — answer with `idx` plus `I` (operational), `P` (operational + operator-only), or `-` (strip both); `allI` marks everything, spaces chain commands on one line (`2P 3-`), later commands win, and `done` leaves. Batch mode stays scriptable: `add svcctl.include=true`, `rm`, `report`, optional folder names at the end. Until a folder opts in it is invisible to `list` and every verb — and `list` and `refresh` warn loudly when the service root holds compose folders but nothing opted in, so a half-migrated host fails loud, not silent.
 
 ## GPU rules
 
