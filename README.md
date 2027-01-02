@@ -22,7 +22,7 @@ from its official release, pinned by sha256.
 
 If any service of a compose file has the label, the whole folder does. See [examples/compose](examples/compose).
 
-**Upgrading from the `svcctl.exclude` label (v0.1.5 and earlier):** the polarity flipped. Add `svcctl.include: "true"` to every operational stack, mark running stacks a human owns with `svcctl.protected: "true"` instead of excluding them, then run `svc_refresh`. Until a folder opts in it is invisible to `list` and every verb — and `list` and `refresh` warn loudly when the service root holds compose folders but nothing opted in, so a half-migrated host fails loud, not silent.
+**Upgrading from the `svcctl.exclude` label (installs before this release):** the polarity flipped. Add `svcctl.include: "true"` to every operational stack, mark running stacks a human owns with `svcctl.protected: "true"` instead of excluding them, then run `svc_refresh`. Until a folder opts in it is invisible to `list` and every verb — and `list` and `refresh` warn loudly when the service root holds compose folders but nothing opted in, so a half-migrated host fails loud, not silent.
 
 ## GPU rules
 
@@ -77,7 +77,7 @@ the state shown in OliveTin is as of the last refresh.
 ### Option A: clone and run
 
 ```bash
-git clone --branch v0.1.4 https://github.com/robertoetcheverryr/olivetin-levers.git
+git clone --branch v0.1.5 https://github.com/robertoetcheverryr/olivetin-levers.git
 cd olivetin-levers && printf '%s\n' "45070d0644e67eeff11274009dc668d01458d26f345b63258696d588f90758b3  svcctl" "4b6d9cf162e000e4dfc148cc49b6278207c35a59f9b9c0e3d6a7dbd849026ca8  sudoers/svcapi" "f53054c9ea43473f19789c10e9b58268bc0a0237b05a61c7a0915345df483b02  olivetin/config.yaml" "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  systemd/OliveTin.service.d/override.conf" | sha256sum -c - && sudo ./install.sh
 ```
 
@@ -104,25 +104,25 @@ id svcapi >/dev/null 2>&1 || sudo useradd --system --shell /usr/sbin/nologin svc
 3. svcctl:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.6/svcctl && echo "45070d0644e67eeff11274009dc668d01458d26f345b63258696d588f90758b3  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.5/svcctl && echo "45070d0644e67eeff11274009dc668d01458d26f345b63258696d588f90758b3  svcctl" | sha256sum -c - && bash -n svcctl && sudo install -D -o root -g root -m 755 svcctl /srv/tools/svcctl )
 ```
 
 4. sudoers (syntax-checked first):
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.6/sudoers/svcapi && echo "4b6d9cf162e000e4dfc148cc49b6278207c35a59f9b9c0e3d6a7dbd849026ca8  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.5/sudoers/svcapi && echo "4b6d9cf162e000e4dfc148cc49b6278207c35a59f9b9c0e3d6a7dbd849026ca8  svcapi" | sha256sum -c - && sudo visudo -cf svcapi && sudo install -o root -g root -m 440 svcapi /etc/sudoers.d/svcapi )
 ```
 
 5. OliveTin config:
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.6/olivetin/config.yaml && echo "f53054c9ea43473f19789c10e9b58268bc0a0237b05a61c7a0915345df483b02  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.5/olivetin/config.yaml && echo "f53054c9ea43473f19789c10e9b58268bc0a0237b05a61c7a0915345df483b02  config.yaml" | sha256sum -c - && sudo install -o root -g root -m 644 config.yaml /etc/OliveTin/config.yaml )
 ```
 
 6. systemd drop-in (runs OliveTin as `svcapi`), the entities directory, and the service-root config (edit `/etc/svcctl.conf` to relocate):
 
 ```bash
-( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.6/systemd/OliveTin.service.d/override.conf && echo "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  override.conf" | sha256sum -c - && sudo install -D -o root -g root -m 644 override.conf /etc/systemd/system/OliveTin.service.d/override.conf )
+( cd "$(mktemp -d)" && curl -fsSLO https://raw.githubusercontent.com/robertoetcheverryr/olivetin-levers/v0.1.5/systemd/OliveTin.service.d/override.conf && echo "d3f5e679937a585e1c2d45c1aa7fc7b1ea9ac98a6fa3f6a94386cfd8babe40e8  override.conf" | sha256sum -c - && sudo install -D -o root -g root -m 644 override.conf /etc/systemd/system/OliveTin.service.d/override.conf )
 sudo install -d -o root -g svcapi -m 750 /etc/OliveTin/entities
 sudo test -f /etc/svcctl.conf || echo 'SVCCTL_ROOT=/srv/ai' | sudo tee /etc/svcctl.conf
 sudo mkdir -p "$(sudo sh -c '. /etc/svcctl.conf; printf %s "${SVCCTL_ROOT:-/srv/ai}"')"
