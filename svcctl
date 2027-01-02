@@ -445,7 +445,7 @@ cmd_up() {
       die "docker compose up --no-recreate failed for $x; its new hold was released, nobody else's holds were touched"
     fi
     NOW="${SVCCTL_NOW:-$(date +%s)}"   # re-stamp at handoff (see the fresh-start path below)
-    holds_lock_do renew "$x" "$hid" "$HOLD_TTL" "$HOLD_MAX_AGE" || true   # rc3/4 = hold already gone or max-age-capped mid-wait: honest as-is, the hold line still means what it says
+    holds_lock_do renew "$x" "$hid" "$HOLD_TTL" "$HOLD_MAX_AGE" || holds_lock_do add "$x" "$hid" "$HOLD_TTL" || true   # a start that outlived the hold's TTL must still hand back a LIVE hold: renew extends it, re-add revives one the run already ate (the revived hold anchors its max age at this acquisition)
     return
   fi
   discover
@@ -498,7 +498,7 @@ cmd_up() {
     die "docker compose up failed for $x; its new hold was released, nobody else's holds were touched"
   fi
   NOW="${SVCCTL_NOW:-$(date +%s)}"   # clock at handoff: a long pull must not have eaten the TTL the caller is handed; max-age still caps total life from acquisition
-  holds_lock_do renew "$x" "$hid" "$HOLD_TTL" "$HOLD_MAX_AGE" || true   # rc3 = hold gone (TTL 0 or expired mid-pull), rc4 = max-age cap reached mid-pull: the printed hold stays honest at its current expiry
+  holds_lock_do renew "$x" "$hid" "$HOLD_TTL" "$HOLD_MAX_AGE" || holds_lock_do add "$x" "$hid" "$HOLD_TTL" || true   # a pull slower than the TTL expires the reserved hold mid-flight: re-add revives the same id so the caller is never handed a dead hold (the revived hold anchors its max age at this acquisition)
 }
 
 # stop, never "compose down": containers are kept and the VRAM is freed. Refuses while any live hold exists:

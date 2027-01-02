@@ -413,6 +413,24 @@ rem="$(python3 -I -c 'import json,sys,time; h=json.load(open(sys.argv[1])); prin
 hid_rv="$(printf '%s\n' "$out_rv" | sed -n 's/^hold \([0-9a-f]\{16\}\)$/\1/p')"
 t ok "release after handoff-fresh check" ./svcctl release rv1 "$hid_rv"
 
+# a start slower than the hold TTL must hand back a LIVE hold: renew at handoff fails (the birth hold
+# expired mid-run) and the same id is re-added. Deterministic: T0 is taken before the start and the
+# assertions pin SVCCTL_NOW around the handoff window (sleep > TTL guarantees handoff past the birth
+# expiry; the revived hold lives TTL past a handoff inside [T0+sleep, T0+sleep+slack]).
+svc rv2 none
+T0="$(date +%s)"
+env SVCCTL_HOLD_TTL=3 SVCCTL_FAKE_UP_SLEEP=4 ./svcctl up rv2 >/dev/null
+t no "slow cold start hands back a live hold (down refuses at T0+5)" env SVCCTL_NOW=$((T0+5)) ./svcctl down rv2
+out_has "the revived hold counted exactly once (no double entry)" "refusing to stop rv2: 1 live hold(s)"
+t ok "the revived hold ages out on its own TTL (down passes at T0+15)" env SVCCTL_NOW=$((T0+15)) ./svcctl down rv2
+svc rv3 none
+echo '[{"State":"running"},{"State":"exited"}]' >"$T/ai/rv3/ps.json"   # running branch (join+revive): the same rule must hold there
+T0="$(date +%s)"
+env SVCCTL_HOLD_TTL=3 SVCCTL_FAKE_UP_SLEEP=4 ./svcctl up rv3 >/dev/null
+t no "slow join hands back a live hold (down refuses at T0+5)" env SVCCTL_NOW=$((T0+5)) ./svcctl down rv3
+out_has "join-path revived hold counted exactly once" "refusing to stop rv3: 1 live hold(s)"
+t ok "join-path revived hold ages out (down passes at T0+15)" env SVCCTL_NOW=$((T0+15)) ./svcctl down rv3
+
 # selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
 mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"
 echo '{"services":{"app":{"labels":{}}}}' >"$T/ai2/q1/config.json"
