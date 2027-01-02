@@ -63,31 +63,31 @@ jobs:
           T="$(mktemp -d)"
           mkdir -p "$T/ent"
           for d in nogpu shrd gpu-pin gpu-env gpu-legacy gpu-cdi gpu-runtime gpu-void gpu-pin-runtime gpu-pin-cdi gpu-runt-void gpu-count gpu-nvdall gpu-nvdidx gpu-none gpu-lbl gpu-devcls gpu-voidmix swd gpu-want brk; do mkdir -p "$T/ai/$d" && touch "$T/ai/$d/docker-compose.yml"; done
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n' "$BB" >"$T/ai/nogpu/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.shared: "true"}\n' "$BB" >"$T/ai/shrd/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, capabilities: [gpu], device_ids: ["%s"]}]}}}\n' "$BB" "$G" >"$T/ai/gpu-pin/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-env/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n' "$BB" >"$T/ai/nogpu/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.shared: "true", svcctl.include: "true"}\n' "$BB" >"$T/ai/shrd/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, capabilities: [gpu], device_ids: ["%s"]}]}}}\n' "$BB" "$G" >"$T/ai/gpu-pin/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    environment: {NVIDIA_VISIBLE_DEVICES: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-env/docker-compose.yml"
           printf 'this: is: not: valid: yaml:\n' >"$T/ai/brk/docker-compose.yml"   # broken compose: real parser error path
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    gpus: all\n' "$BB" >"$T/ai/gpu-legacy/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    devices: ["nvidia.com/gpu=all"]\n' "$BB" >"$T/ai/gpu-cdi/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    runtime: nvidia\n' "$BB" >"$T/ai/gpu-runtime/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "void"}\n' "$BB" >"$T/ai/gpu-void/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    runtime: nvidia\n    environment: {NVIDIA_VISIBLE_DEVICES: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-pin-runtime/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    devices: ["nvidia.com/gpu=%s"]\n' "$BB" "$G" >"$T/ai/gpu-pin-cdi/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    runtime: nvidia\n    environment: {NVIDIA_VISIBLE_DEVICES: "void"}\n' "$BB" >"$T/ai/gpu-runt-void/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n' "$BB" >"$T/ai/swd/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, capabilities: [gpu], device_ids: ["%s"]}]}}}\n' "$BB" "$G" >"$T/ai/gpu-want/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]}}}\n' "$BB" >"$T/ai/gpu-count/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "all"}\n' "$BB" >"$T/ai/gpu-nvdall/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "0"}\n' "$BB" >"$T/ai/gpu-nvdidx/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    environment: {NVIDIA_VISIBLE_DEVICES: "none"}\n' "$BB" >"$T/ai/gpu-none/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {note: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-lbl/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    devices: ["/dev/nvidia0:/dev/nvidia0"]\n' "$BB" >"$T/ai/gpu-devcls/docker-compose.yml"
-          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    gpus: all\n    environment: {NVIDIA_VISIBLE_DEVICES: "void"}\n' "$BB" >"$T/ai/gpu-voidmix/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    gpus: all\n' "$BB" >"$T/ai/gpu-legacy/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    devices: ["nvidia.com/gpu=all"]\n' "$BB" >"$T/ai/gpu-cdi/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    runtime: nvidia\n' "$BB" >"$T/ai/gpu-runtime/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    environment: {NVIDIA_VISIBLE_DEVICES: "void"}\n' "$BB" >"$T/ai/gpu-void/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    runtime: nvidia\n    environment: {NVIDIA_VISIBLE_DEVICES: "%s"}\n' "$BB" "$G" >"$T/ai/gpu-pin-runtime/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    devices: ["nvidia.com/gpu=%s"]\n' "$BB" "$G" >"$T/ai/gpu-pin-cdi/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    runtime: nvidia\n    environment: {NVIDIA_VISIBLE_DEVICES: "void"}\n' "$BB" >"$T/ai/gpu-runt-void/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n' "$BB" >"$T/ai/swd/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, capabilities: [gpu], device_ids: ["%s"]}]}}}\n' "$BB" "$G" >"$T/ai/gpu-want/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    deploy: {resources: {reservations: {devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]}}}\n' "$BB" >"$T/ai/gpu-count/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    environment: {NVIDIA_VISIBLE_DEVICES: "all"}\n' "$BB" >"$T/ai/gpu-nvdall/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    environment: {NVIDIA_VISIBLE_DEVICES: "0"}\n' "$BB" >"$T/ai/gpu-nvdidx/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    environment: {NVIDIA_VISIBLE_DEVICES: "none"}\n' "$BB" >"$T/ai/gpu-none/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {note: "%s", svcctl.include: "true"}\n' "$BB" "$G" >"$T/ai/gpu-lbl/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    devices: ["/dev/nvidia0:/dev/nvidia0"]\n' "$BB" >"$T/ai/gpu-devcls/docker-compose.yml"
+          printf 'services:\n  app:\n    image: %s\n    command: sleep 3600\n    labels: {svcctl.include: "true"}\n    gpus: all\n    environment: {NVIDIA_VISIBLE_DEVICES: "void"}\n' "$BB" >"$T/ai/gpu-voidmix/docker-compose.yml"
           export SVCCTL_ROOT="$T/ai" SVCCTL_ENTITIES="$T/ent/services.json" SVCCTL_LOCK="$T/lock" SVCCTL_HOLDDIR="$T/holds" SVCCTL_HOLDLOCK="$T/holdlock" SVCCTL_HOLD_TTL=0   # holds lifecycle is the self-check suite's job; this job proves GPU semantics on real compose (holds dormant but writable: unprivileged user cannot create /run/svcctl)
           out="$(./svcctl list)"; echo "$out"
           # a broken folder must be INVALID data, not a fatal error, through the real compose parser
-          grep -q 'brk .*INVALID: cannot read the compose file' <<<"$out" || { echo "broken folder not flagged INVALID"; exit 1; }
+          if grep -q "brk" <<<"$out"; then echo "unreadable folder without opt-in visible"; exit 1; fi
           grep -q 'nogpu' <<<"$out" || { echo "healthy services hidden by the broken folder"; exit 1; }
           if ./svcctl up brk; then echo "up accepted a broken folder"; exit 1; fi
           # every pinned GPU declaration shape must resolve to the UUID through real compose config output

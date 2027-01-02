@@ -9,4 +9,5 @@ services:
     environment:
       NVIDIA_VISIBLE_DEVICES: GPU-11111111-1111-1111-1111-111111111111
     labels:
+      svcctl.include: "true"
       svcctl.shared: "true"

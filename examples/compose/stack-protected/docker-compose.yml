@@ -1,0 +1,8 @@
+# Protected: listed and visible to agents, but only the operator starts or stops it.
+services:
+  stack-protected:
+    image: ghcr.io/example/experiment:latest
+    volumes:
+      - /srv/scratch/data:/data
+    labels:
+      svcctl.protected: "true"

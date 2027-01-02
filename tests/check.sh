@@ -59,7 +59,7 @@ svc() {
     count) dev='"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","count":1,"capabilities":["gpu"]}]}}},' ;;
     *) dev='"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","capabilities":["gpu"],"device_ids":["'"$2"'"]}]}}},' ;;
   esac
-  echo '{"services":{"app":{'"$dev"'"labels":{"svcctl.shared":"'"${4:-false}"'"}}}}' >"$d/config.json"
+  echo '{"services":{"app":{'"$dev"'"labels":{"svcctl.include":"true","svcctl.shared":"'"${4:-false}"'"}}}}' >"$d/config.json"
   echo '[{"State":"'"${3:-exited}"'"}]' >"$d/ps.json"
 }
 
@@ -73,7 +73,9 @@ log_lacks() { ! grep -qF -- "$2" "$T/log" || { bad=1; echo "FAIL: $1"; }; }
 
 svc e1 "$U0" running; svc e2 "$U0"; svc s1 GPU-11111111-1111-1111-1111-111111111111 running true
 svc s2 GPU-11111111-1111-1111-1111-111111111111 exited true; svc n1 none; svc n2 none running; svc bad count
-svc hidden "$U0"; sed -i 's/"false"/"x"/; s/"labels":{/"labels":{"svcctl.exclude":"true",/' "$T/ai/hidden/config.json"
+mkdir -p "$T/ai/hidden"; touch "$T/ai/hidden/docker-compose.yml"
+echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/hidden/config.json"
+echo '[{"State":"exited"}]' >"$T/ai/hidden/ps.json"
 : >"$T/log"
 
 for name in ../e1 a/b "a b" -x "" "e1;id" $'e1\n' nope hidden; do t no "bad name '$name'" ./svcctl up "$name"; done
@@ -92,11 +94,10 @@ log_lacks "invalid folder name never reached docker" "inv@lid compose up"
 # a folder whose compose cannot be read is INVALID data, not a fatal error: the rest of the box stays usable
 mkdir -p "$T/ai/brk"; touch "$T/ai/brk/docker-compose.yml"   # fake docker `config` cats a missing config.json and fails
 t ok "list survives a broken compose folder" ./svcctl list
-out_has "broken folder flagged INVALID with reason" "INVALID: cannot read the compose file of brk"
-out_has "docker's real error surfaces, not a parser traceback" "No such file"
+grep -qF brk "$T/out" && { bad=1; echo "FAIL: unreadable folder without opt-in became visible"; }
 out_has "healthy services listed despite the broken folder" "e1"
-t no "up refuses the broken folder" ./svcctl up brk
-out_has "the refusal repeats the compose error" "cannot read the compose file of brk"
+t no "up refuses the unreadable folder by name" ./svcctl up brk
+out_has "refusal points at the service list" "known service name"
 log_lacks "broken folder never received docker up" "brk compose up"
 
 # a service folder is the python parser's cwd: a stdlib-shadowing module there must never execute (python3 -I)
@@ -131,7 +132,7 @@ d = json.load(open(sys.argv[1]))
 names = [e["name"] for e in d]
 assert "e1" in names and "bad" in names and "n1" in names and "hidden" not in names
 assert names == sorted(names) and len(names) == len(set(names))
-assert all(sorted(e) == ["error", "gpu", "holds", "holds_expires", "name", "shared", "state", "valid"] for e in d)
+assert all(sorted(e) == ["error", "gpu", "holds", "holds_expires", "name", "protected", "shared", "state", "valid"] for e in d)
 e1 = [e for e in d if e["name"] == "e1"][0]
 assert e1["state"] == "running" and e1["gpu"].startswith("GPU-") and e1["valid"] is True and e1["error"] is None and e1["shared"] is False
 assert all(e["holds"] == 0 and e["holds_expires"] is None for e in d)   # TTL 0 suite default: no hold is ever live outside the holds block
@@ -172,7 +173,11 @@ out_has "lowercase host uuid forms the uppercase lock key" "gpu=$U0"
 
 # GPU request shapes outside deploy.resources (live-verified against real compose config output)
 printf '%s\n%s\n' "$U0" GPU-11111111-1111-1111-1111-111111111111 > "$T/gpus"   # multi-GPU host: unpinned must INVALID, not resolve
-shape() { mkdir -p "$T/ai/$1"; touch "$T/ai/$1/docker-compose.yml"; echo "$2" >"$T/ai/$1/config.json"; echo '[{"State":"exited"}]' >"$T/ai/$1/ps.json"; }
+shape() { mkdir -p "$T/ai/$1"; touch "$T/ai/$1/docker-compose.yml"; echo "$2" >"$T/ai/$1/config.json"
+  python3 -I -c 'import json,sys; p=sys.argv[1]; d=json.load(open(p))
+for s in (d.get("services") or {}).values(): s.setdefault("labels", {})["svcctl.include"]="true"
+json.dump(d, open(p, "w"))' "$T/ai/$1/config.json"
+  echo '[{"State":"exited"}]' >"$T/ai/$1/ps.json"; }
 shape leg-shape '{"services":{"app":{"gpus":[{"count":-1}]}}}'
 shape cdi-shape '{"services":{"app":{"devices":[{"source":"nvidia.com/gpu=all","target":"nvidia.com/gpu=all","permissions":"rwm"}]}}}'
 shape run-shape '{"services":{"app":{"runtime":"nvidia"}}}'
@@ -238,7 +243,7 @@ svc f1 "$U0" running
 mv "$T/ai/f1/config.json" "$T/ai/f1/config.json.bak"
 t no "up refused while an unreadable running GPU holder exists" ./svcctl up e2
 out_has "refusal names the unverifiable holder" "f1(unverifiable)"
-out_has "broken in-lever holder carries the managed class with hold state and verb" "f1(unverifiable) (managed — no live holds — svc_down f1)"
+out_has "unreadable holder is outside the levers with its folder" "f1(unverifiable) [not under the levers — ask the user; do not investigate or stop it yourself; folder $T/ai/f1]"
 echo '[{"State":"paused"}]' >"$T/ai/f1/ps.json"   # a paused container holds VRAM: dropping its status filter must bite here
 t no "a paused holder in the broken folder blocks too" ./svcctl up e2
 out_has "paused refusal names the unverifiable holder" "f1(unverifiable)"
@@ -293,18 +298,18 @@ echo '[{"State":"exited"}]' >"$T/ai/y2/ps.json"   # deterministic: y2 may be the
 mkdir -p "$T/ai/open_webui" "$T/ai/proxyng" "$T/ai/proxygpu"
 touch "$T/ai/open_webui/docker-compose.yml" "$T/ai/proxyng/docker-compose.yml" "$T/ai/proxygpu/docker-compose.yml"
 echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/open_webui/config.json"
-echo '{"services":{"app":{"labels":{"svcctl.exclude":"true"}}}}' >"$T/ai/proxyng/config.json"
+echo '{"services":{"app":{"labels":{}}}}' >"$T/ai/proxyng/config.json"
 cp "$T/ai/proxyng/config.json" "$T/ai/proxygpu/config.json"
 for h in open_webui proxyng proxygpu; do echo '[{"State":"running"}]' >"$T/ai/$h/ps.json"; echo '{"HostConfig":{"DeviceRequests":null,"Devices":[]},"Config":{"Env":["PATH=/usr/bin"]}}' >"$T/ai/$h/inspect.json"; done
-t ok "no-GPU containers in underscore-named and excluded folders do not block" ./svcctl up y2
+t ok "no-GPU containers in underscore-named and unmarked folders do not block" ./svcctl up y2
 echo '[{"State":"exited"}]' >"$T/ai/y2/ps.json"   # the sweep must actually run below: up on a RUNNING y2 short-circuits (hold only, no compose)
 echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":-1,"DeviceIDs":null,"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"
-t no "excluded folder holding a count:all GPU container blocks" ./svcctl up y2
+t no "unmarked folder holding a count:all GPU container blocks" ./svcctl up y2
 out_has "count-grant refusal names the container GPU truth" "proxygpu(unspecified-gpu)"
 echo '{"HostConfig":{"DeviceRequests":[{"Driver":"nvidia","Count":0,"DeviceIDs":["gpu-22222222-2222-2222-2222-222222222222"],"Capabilities":[["gpu"]]}],"Devices":[]},"Config":{"Env":[]}}' >"$T/ai/proxygpu/inspect.json"   # lowercase daemon data: normalization applies here too
-t no "excluded folder holding the same GPU blocks" ./svcctl up y2
+t no "unmarked folder holding the same GPU blocks" ./svcctl up y2
 out_has "conflict refusal names the container GPU truth" "proxygpu(gpu-conflict)"
-out_has "conflict refusal marks the excluded holder outside the levers with its folder" "proxygpu(gpu-conflict) [not under the levers — ask the user; do not investigate or stop it yourself; folder $T/ai/proxygpu]"
+out_has "conflict refusal marks the unmarked holder outside the levers with its folder" "proxygpu(gpu-conflict) [not under the levers — ask the user; do not investigate or stop it yourself; folder $T/ai/proxygpu]"
 t ok "list runs while an out-of-levers GPU holder is present" ./svcctl list
 out_has "list footer names the out-of-levers holder and its folder" "proxygpu(holds $U2) at $T/ai/proxygpu"
 out_has "list footer names the class for the agent" "GPU holders not under the levers"
@@ -314,6 +319,50 @@ out_has "footer renders an unnameable grant in words" "proxygpu(holds a GPU no U
 t ok "list marks a failed docker query without failing" env SVCCTL_FAKE_PS_FAIL=1 ./svcctl list
 out_has "footer marks the failed query with the daemon line and folder" "proxygpu(docker query failed: fake: cannot connect to the daemon) at $T/ai/proxygpu"
 rm -rf "$T/ai/open_webui" "$T/ai/proxyng" "$T/ai/proxygpu"
+# ---- opt-in labels: without svcctl.include a folder is inert; svcctl.protected is visible but operator-only
+svc_prot() { local d="$T/ai/$1"; mkdir -p "$d"; touch "$d/docker-compose.yml"
+  echo '{"services":{"app":{"deploy":{"resources":{"reservations":{"devices":[{"driver":"nvidia","capabilities":["gpu"],"device_ids":["'"$2"'"]}]}}},"labels":{"svcctl.include":"true","svcctl.protected":"true"}}}}' >"$d/config.json"
+  echo '[{"State":"'"${3:-exited}"'"}]' >"$d/ps.json"; }
+svc_prot pr1 "$U2" exited
+t no "up refuses a protected service" ./svcctl up pr1
+out_has "protected refusal names who runs it" "pr1 is protected — the operator runs it"
+log_lacks "protected up never touched docker" "pr1 compose up"
+t no "down refuses a protected service" ./svcctl down pr1
+t no "renew refuses a protected service" ./svcctl renew pr1 0000000000000000
+out_has "renew refusal on protected names the class, not the hold" "pr1 is protected"
+t no "release refuses a protected service" ./svcctl release pr1 0000000000000000
+t ok "status shows the protected service" ./svcctl status pr1
+grep -E "^pr1 .* protected$" "$T/out" || { bad=1; echo "FAIL: protected annotation missing from the row"; }
+t ok "force-down still works on protected (human override)" ./svcctl force-down pr1
+log_has "force-down stopped the protected stack" "pr1 compose stop"
+t ok "list --json carries the protected flag" ./svcctl list --json
+python3 -I - "$T/out" <<'PY' || { bad=1; echo "FAIL: protected flag wrong in list --json"; }
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert [e for e in d if e["name"] == "pr1"][0]["protected"] is True
+assert [e for e in d if e["name"] == "e1"][0]["protected"] is False
+PY
+# a running protected service blocks rivals with its own class (no hold machinery, no down path)
+echo '[{"State":"running"}]' >"$T/ai/pr1/ps.json"
+svc rr1 "$U2"
+t no "protected running service blocks a GPU rival" ./svcctl up rr1
+out_has "protected blocker class names the reason and the move" "pr1(gpu-conflict) (protected — operator-managed; ask the user)"
+log_lacks "rival never started while protected holder runs" "rr1 compose up"
+echo '[{"State":"exited"}]' >"$T/ai/pr1/ps.json"
+rm -rf "$T/ai/rr1"
+# protected services stay out of the entity dropdown
+t ok "refresh with a protected service present" ./svcctl refresh
+grep -q '"name":"pr1"' "$T/ent/services.json" && { bad=1; echo "FAIL: protected service leaked into the entity dropdown"; }
+grep -q '"name":"e1"' "$T/ent/services.json" || { bad=1; echo "FAIL: refresh stopped writing managed entities with protected present"; }
+# a root where every folder skipped opt-in says so loudly instead of printing silence
+mkdir -p "$T/oin/quiet"; touch "$T/oin/quiet/docker-compose.yml"
+echo '{"services":{"app":{"labels":{}}}}' >"$T/oin/quiet/config.json"
+echo '[{"State":"exited"}]' >"$T/oin/quiet/ps.json"
+t ok "list warns when no folder opted in" env SVCCTL_ROOT="$T/oin" ./svcctl list
+out_has "zero-managed warning names the include label" "svcctl.include"
+rm -rf "$T/ai/pr1" "$T/holds/pr1.json"
+
+
 
 # ---- holds: acquire/renew/release lifecycle, TTL, max-age, down refusal, force-down, no-recreate, rollback, corruption
 svc h1 "$U2"
@@ -437,7 +486,7 @@ t ok "join-path revived hold ages out (down passes at T0+15)" env SVCCTL_NOW=$((
 
 # selectable service root via the conf file (SVCCTL_CONF is the test hook for the conf path)
 mkdir -p "$T/ai2/q1"; touch "$T/ai2/q1/docker-compose.yml"
-echo '{"services":{"app":{"labels":{}}}}' >"$T/ai2/q1/config.json"
+echo '{"services":{"app":{"labels":{"svcctl.include":"true"}}}}' >"$T/ai2/q1/config.json"
 echo '[{"State":"exited"}]' >"$T/ai2/q1/ps.json"
 printf 'SVCCTL_ROOT="%s"\n' "$T/ai2" >"$T/svcctl.conf"
 t ok "conf selects the service root" env -u SVCCTL_ROOT SVCCTL_CONF="$T/svcctl.conf" ./svcctl list

@@ -13,3 +13,5 @@ services:
             - driver: nvidia
               capabilities: [gpu]
               device_ids: ["GPU-00000000-0000-0000-0000-000000000000"]
+    labels:
+      svcctl.include: "true"

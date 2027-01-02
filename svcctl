@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # svcctl - start/stop compose services under /srv/ai with GPU mutual exclusion. Run as root (via sudo).
 #   svcctl list | status [name] | up <name> | down <name> | renew <name> <hold> | release <name> <hold> | force-down <name> | refresh
-# Service labels: svcctl.exclude: "true" hides a folder; svcctl.shared: "true" lets it share a GPU with other shared services.
+# Service labels: svcctl.include: "true" opts a folder in (folders without it are inert: not listed, no verbs;
+#   their containers are still swept for GPU truth); svcctl.protected: "true" lists a folder but keeps it operator-only;
+#   svcctl.shared: "true" lets it share a GPU with other shared services.
 set -euo pipefail
 export LC_ALL=C   # so [A-Za-z] in the name check means ASCII only
 SVCCTL_CONF="${SVCCTL_CONF:-/etc/svcctl.conf}"                    # operator config: selects the service root
@@ -26,7 +28,7 @@ die() { echo "$*" >&2; exit 1; }
 usage() { echo "usage: svcctl list [--json] | status [name] | up <name> | down <name> | renew <name> <hold> | release <name> <hold> | force-down <name> | refresh" >&2; exit 2; }
 
 # stdin: docker compose config --format json; argv[1]: the host's GPU UUIDs, comma separated.
-# stdout: exclude|shared|uuids|note  (note is set when a service wants a GPU it cannot name by UUID)
+# stdout: include|protected|shared|uuids|note  (note is set when a service wants a GPU it cannot name by UUID)
 read -r -d '' PY_CFG <<'PY' || true
 import json, re, sys
 host = [g for g in sys.argv[1].split(",") if g]
@@ -38,11 +40,12 @@ def as_map(v):  # shortcut: Compose may render labels/environment as a map or a 
         return dict(i.partition("=")[::2] for i in v if isinstance(i, str))
     return v if isinstance(v, dict) else {}
 
-excl = shared = False
+incl = prot = shared = False
 uuids, bad = set(), []
 for name, svc in (json.load(sys.stdin).get("services") or {}).items():
     labels = as_map(svc.get("labels"))
-    excl |= str(labels.get("svcctl.exclude")).lower() == "true"
+    incl |= str(labels.get("svcctl.include")).lower() == "true"
+    prot |= str(labels.get("svcctl.protected")).lower() == "true"
     shared |= str(labels.get("svcctl.shared")).lower() == "true"
     ids, hard, runtime_n, no_gpu = set(), False, False, False   # ids: UUIDs named by GPU fields; hard: a shape that GRANTS beyond view (count/all/index/CDI-all//dev-nvidia) — unpinned even if other fields name UUIDs; runtime_n: soft request, satisfied by any ids; no_gpu: explicit void/none (cancels only the soft request)
     devs = (((svc.get("deploy") or {}).get("resources") or {}).get("reservations") or {}).get("devices") or []
@@ -103,7 +106,7 @@ for name, svc in (json.load(sys.stdin).get("services") or {}).items():
             bad.append(name)
     uuids |= ids
 note = "requests a GPU without a UUID; pin device_ids by UUID (" + ", ".join(bad) + ")" if bad else ""
-print("|".join([str(excl).lower(), str(shared).lower(), ",".join(sorted(uuids)), note]))
+print("|".join([str(incl).lower(), str(prot).lower(), str(shared).lower(), ",".join(sorted(uuids)), note]))
 PY
 
 # stdin: docker compose ps --format json. running = any container running or restarting.
@@ -164,10 +167,10 @@ PY
 PY_LIST='import sys, json
 out = []
 for line in sys.stdin:
-    n, st, sh, gpu, bad, note, hold = line.rstrip("\n").split(chr(31))
+    n, st, sh, gpu, bad, note, hold, prot = line.rstrip("\n").split(chr(31))
     hc, _, he = hold.partition("|")
     out.append({"name": n, "state": st, "shared": sh == "true", "gpu": gpu or None, "valid": bad != "1", "error": note or None,
-                "holds": int(hc) if hc.isdigit() else -1, "holds_expires": int(he) if he.isdigit() else None})
+                "holds": int(hc) if hc.isdigit() else -1, "holds_expires": int(he) if he.isdigit() else None, "protected": prot == "true"})
 print(json.dumps(out))'
 
 # Holds coordination (polite-agent interference only; the GPU sweep is the hard boundary).
@@ -251,7 +254,7 @@ else:
 PY
 
 HOST_GPUS="$(nvidia-smi --query-gpu=uuid --format=csv,noheader 2>/dev/null | tr -d ' ' | paste -sd, - || true)"
-declare -A SHARED GPUS NOTE BROKEN
+declare -A SHARED GPUS NOTE PROT
 NAMES=()
 ST=""
 
@@ -280,25 +283,25 @@ hold_state() {
   fi
 }
 
-# load <name>: fills SHARED/GPUS/NOTE (+BROKEN when the compose cannot be read). Fails if the folder is missing or excluded.
+# load <name>: fills SHARED/GPUS/NOTE/PROT. Fails (invisible) unless the folder is readable AND opted in:
+# an unreadable compose cannot prove its own svcctl.include label, so it gets no row and no verb - the daemon
+# sweep still asks its containers what GPUs they really hold, which is where unreadable holders surface.
 load() {
-  local out excl errf
+  local out incl errf
   [[ -f "$ROOT/$1/docker-compose.yml" ]] || return 1
   errf="$(mktemp)"
-  if out="$(cd "$ROOT/$1" && docker compose config --format json 2>"$errf" | python3 -I -c "$PY_CFG" "$HOST_GPUS" 2>>"$errf")"; then
-    rm -f "$errf"
-  else
-    # a broken compose is data, not death: flag the folder, keep every other service reachable
-    local detail
-    detail="$(head -c 300 "$errf" | tr '\n' ' ')"
-    rm -f "$errf"
-    BROKEN["$1"]=true
-    NOTE["$1"]="cannot read the compose file of $1${detail:+ — docker/python said: $detail}"
-    SHARED["$1"]=false; GPUS["$1"]=""
-    return 0
+  if ! out="$(cd "$ROOT/$1" && docker compose config --format json 2>"$errf" | python3 -I -c "$PY_CFG" "$HOST_GPUS" 2>>"$errf")"; then
+    rm -f "$errf"; return 1
   fi
-  IFS='|' read -r excl SHARED["$1"] GPUS["$1"] NOTE["$1"] <<<"$out"
-  [[ "$excl" != true ]]
+  rm -f "$errf"
+  IFS='|' read -r incl PROT["$1"] SHARED["$1"] GPUS["$1"] NOTE["$1"] <<<"$out"
+  [[ "$incl" == true || "${PROT[$1]}" == true ]]
+}
+
+# refuse_protected <name>: protected stacks belong to the operator - every agent verb stops here.
+refuse_protected() {
+  [[ "${PROT[${1:-}]:-false}" == true ]] && die "$1 is protected — the operator runs it; ask the user, do not start or stop it yourself"
+  return 0
 }
 
 discover() {
@@ -367,18 +370,15 @@ state() {
 }
 
 line() {
-  local hs hcnt
+  local hs hcnt pmark=""
   hs="$(holds_lock_do check "$1" 2>/dev/null | head -n1 || true)"; hcnt="${hs%%|*}"
   [[ "$hcnt" =~ ^[0-9]+$ ]] || hcnt="?"
   [[ "$hcnt" == 0 ]] && hcnt="" || hcnt=" holds=$hcnt"
-  if [[ "${BROKEN[$1]:-}" == true ]]; then
-    printf '%-24s %-8s shared=%-5s gpu=%s  INVALID: %s%s\n' "$1" "-" "false" "-" "${NOTE[$1]}" "$hcnt"
-  else
-    state "$1"; printf '%-24s %-8s shared=%-5s gpu=%s%s%s\n' "$1" "$ST" "${SHARED[$1]}" "${GPUS[$1]:--}" "${NOTE[$1]:+  INVALID: ${NOTE[$1]}}" "$hcnt"
-  fi
+  [[ "${PROT[$1]:-false}" == true ]] && pmark=" protected"
+  state "$1"; printf '%-24s %-8s shared=%-5s gpu=%s%s%s%s\n' "$1" "$ST" "${SHARED[$1]}" "${GPUS[$1]:--}" "${NOTE[$1]:+  INVALID: ${NOTE[$1]}}" "$hcnt" "$pmark"
 }
 
-# one <args>: exactly one valid name of a discovered, non-excluded service
+# one <args>: exactly one valid name of a discovered, opted-in service
 one() {
   if [[ $# -ne 1 ]] || ! valid "$1" || ! load "$1"; then die "need exactly one known service name (see: list)"; fi
 }
@@ -393,9 +393,12 @@ overlap() {  # do two comma separated UUID lists share an entry?
 cmd_list() {
   local n y held foot="" ucsv rest unspec unver
   discover
+  if [[ ${#NAMES[@]} -eq 0 ]] && compgen -G "$ROOT/*/docker-compose.yml" >/dev/null; then
+    echo 'warning: folders sit under the service root but none opted in (add the svcctl.include: "true" label to manage one)' >&2
+  fi
   if [[ "${JSON:-}" != 1 ]]; then
     for n in "${NAMES[@]}"; do line "$n"; done
-    # The rows above only ever show what the levers can name. Holders they cannot name (excluded folders,
+    # The rows above only ever show what the levers can name. Holders they cannot name (opted-out folders,
     # junk-named folders, compose-less folders) whose running containers actually hold a GPU get one trailing
     # line — an agent must never discover a blocker only by being refused. Same reason precedence as the
     # refusal, in words a human can read; a failed docker query is marked, never fatal to list.
@@ -421,12 +424,8 @@ cmd_list() {
   local recs=()
   for n in "${NAMES[@]}"; do
     hs="$(holds_lock_do check "$n" 2>/dev/null | head -n1 || true)"; [[ "$hs" == *"|"* ]] || hs="-|-"
-    if [[ "${BROKEN[$n]:-}" == true ]]; then
-      recs+=("$n"$'\x1f'"-"$'\x1f'"false"$'\x1f'""$'\x1f'"1"$'\x1f'"${NOTE[$n]:-}"$'\x1f'"$hs")
-    else
-      state "$n"
-      recs+=("$n"$'\x1f'"$ST"$'\x1f'"${SHARED[$n]}"$'\x1f'"${GPUS[$n]:-}"$'\x1f'"${NOTE[$n]:+1}"$'\x1f'"${NOTE[$n]:-}"$'\x1f'"$hs")
-    fi
+    state "$n"
+    recs+=("$n"$'\x1f'"$ST"$'\x1f'"${SHARED[$n]}"$'\x1f'"${GPUS[$n]:-}"$'\x1f'"${NOTE[$n]:+1}"$'\x1f'"${NOTE[$n]:-}"$'\x1f'"$hs"$'\x1f'"${PROT[$n]:-false}")
   done
   [[ ${#recs[@]} -eq 0 ]] && { echo "[]"; return; }
   printf '%s\n' "${recs[@]}" | python3 -I -c "$PY_LIST"
@@ -440,6 +439,7 @@ hold_hint() {  # machine line first (agents parse "hold <id>"), human guidance s
 cmd_up() {
   local x="${1:-}" y blockers="" hid
   one "$@"
+  refuse_protected "$x"
   [[ -z "${NOTE[$x]}" ]] || die "refusing to start $x: ${NOTE[$x]}"
   # One global lock over every decision of this command, the state read included: a second up that queues
   # behind the first re-reads the state under the lock (the first one just started the container -> the
@@ -472,9 +472,12 @@ cmd_up() {
     overlap "${GPUS[$x]}" "${GPUS[$y]}" || continue
     [[ "${SHARED[$x]}" == true && "${SHARED[$y]}" == true ]] && continue
     state "$y"
-    [[ "$ST" == running ]] && blockers+=" $y(gpu-conflict) (managed — $(hold_state "$y") — svc_down $y)"
+    if [[ "$ST" == running ]]; then
+      if [[ "${PROT[$y]}" == true ]]; then blockers+=" $y(gpu-conflict) (protected — operator-managed; ask the user)"
+      else blockers+=" $y(gpu-conflict) (managed — $(hold_state "$y") — svc_down $y)"; fi
+    fi
   done
-  # Every GPU holder the service model cannot vouch for (unreadable compose, broken/flagged, excluded,
+  # Every GPU holder the service model cannot vouch for (unreadable or opted-out compose, flagged,
   # out-of-pattern name, no compose) is asked from the DAEMON, not the folder: containers by working_dir
   # label, then `docker inspect` for the GPUs those containers ACTUALLY hold. A container with no GPU
   # blocks nothing even in an unreadable folder; a container with a real overlap or an unnameable grant
@@ -485,7 +488,7 @@ cmd_up() {
       y="${y%/}"; y="${y##*/}"
       [[ -d "$ROOT/$y" && "$y" != "$x" ]] || continue   # an empty root leaves the glob literal
       case " ${NAMES[*]-} " in
-        *" $y "*) [[ -n "${BROKEN[$y]:-}${NOTE[$y]}" ]] || continue ;;   # readable clean ones went through the overlap check
+        *" $y "*) [[ -n "${NOTE[$y]:-}" ]] || continue ;;   # opted-in and clean went through the overlap check
       esac
       # daemon truth per folder — see out_holder: every label path form, running/restarting/paused, all
       # containers scanned so the reason token is the most actionable one (held_decision).
@@ -493,7 +496,7 @@ cmd_up() {
       held_decision "$held" "${GPUS[$x]}"
       [[ -n "$REASON" ]] || continue
       case " ${NAMES[*]-} " in
-        *" $y "*) cls=" (managed — $(hold_state "$y") — svc_down $y)" ;;
+        *" $y "*) if [[ "${PROT[$y]:-false}" == true ]]; then cls=" (protected — operator-managed; ask the user)"; else cls=" (managed — $(hold_state "$y") — svc_down $y)"; fi ;;
         *)        cls=" [not under the levers — ask the user; do not investigate or stop it yourself; folder $ROOT/$y]" ;;
       esac
       blockers+=" $y($REASON)$cls"
@@ -524,6 +527,7 @@ cmd_up() {
 cmd_down() {
   local x="${1:-}" hs cnt minexp mins
   one "$@"
+  refuse_protected "$x"
   { exec 9>"$LOCK"; } 2>/dev/null || die "cannot open the lock file $LOCK"
   flock 9 || die "cannot lock $LOCK"
   NOW="${SVCCTL_NOW:-$(date +%s)}"   # the lock wait can span a whole image pull: expiry arithmetic must use a fresh clock, not dispatch time (SVCCTL_NOW pins it in tests)
@@ -557,6 +561,7 @@ cmd_renew() {
   [[ $# -eq 2 ]] || die "usage: svc_renew <name> <hold>"
   valid_hold "$hid" || die "the hold id is the 16 lowercase hex characters printed by svc_up"
   one "$1"
+  refuse_protected "$x"
   holds_lock_do renew "$x" "$hid" "$HOLD_TTL" "$HOLD_MAX_AGE" || rc=$?
   case "$rc" in
     0) printf 'renewed %s\n' "$hid" ;;
@@ -572,6 +577,7 @@ cmd_release() {
   [[ $# -eq 2 ]] || die "usage: svc_release <name> <hold>"
   valid_hold "$hid" || die "the hold id is the 16 lowercase hex characters printed by svc_up"
   one "$1"
+  refuse_protected "$x"
   holds_lock_do del "$x" "$hid" || rc=$?
   case "$rc" in
     0) printf 'released %s (nothing was stopped: releasing never touches the service)\n' "$hid" ;;
@@ -586,7 +592,10 @@ cmd_refresh() {
   local tmp n hf hn known
   [[ -d "$ENTITIES" ]] && die "entities path $ENTITIES is a directory (mv would move into it and report success)"
   discover
-  # Prune hold files of folders this scan does not know (deleted, renamed, or since-excluded):
+  if [[ ${#NAMES[@]} -eq 0 ]] && compgen -G "$ROOT/*/docker-compose.yml" >/dev/null; then
+    echo 'warning: folders sit under the service root but none opted in (add the svcctl.include: "true" label to manage one)' >&2
+  fi
+  # Prune hold files of folders this scan does not know (deleted, renamed, or since opted out):
   # holds are keyed by name alone, so an orphan file would block the NEXT service to wear that name.
   for hf in "$HOLDDIR"/*.json; do
     [[ -e "$hf" ]] || continue
@@ -598,7 +607,8 @@ cmd_refresh() {
   tmp="$(mktemp "$(dirname "$ENTITIES")/.services.XXXXXX" 2>/dev/null)" || die "cannot create a temp file next to $ENTITIES"
   trap 'rm -f "$tmp"' EXIT     # any mid-loop die must not leave the temp beside the entities file
   for n in "${NAMES[@]}"; do
-    [[ -z "${NOTE[$n]}" ]] || continue
+    [[ -z "${NOTE[$n]}" ]] || continue        # flagged services stay out of the dropdown
+    [[ "${PROT[$n]:-false}" != true ]] || continue   # protected: visible in list, never a dropdown choice
     state "$n"
     printf '{"name":"%s","state":"%s","gpu":"%s","shared":%s}\n' "$n" "$ST" "${GPUS[$n]}" "${SHARED[$n]}" >>"$tmp"
   done
